@@ -1,12 +1,30 @@
-"""Three-level Circuit Breaker (user -> workspace -> global) and Usage Ledger protocol."""
+"""Three-level Circuit Breaker (user -> workspace -> global) and Usage Ledger protocol.
 
+Global Lock Ordering Invariant (prevents AB-BA deadlocks across all operations):
+    1. Advisory Lock Level 1: pg_advisory_xact_lock(LOCK_NS_GLOBAL=1, 1)
+    2. Advisory Lock Level 2: pg_advisory_xact_lock(LOCK_NS_WORKSPACE=2, hashtext(workspace_id))
+    3. Advisory Lock Level 3: pg_advisory_xact_lock(LOCK_NS_USER=3, hashtext(user_id))
+    4. Table Row Locks on `usage_ledger` (SELECT ... FOR UPDATE / UPDATE)
+    5. Table Row Lock on `system_limits` (SELECT ... WHERE id = 1 FOR UPDATE)
+
+Every mutating financial operation (`reserve`, `settle`, `release`, `mark_unknown_outcome`,
+`reconcile_release`, `sweep_stale_reservations`) executes inside an autonomous transaction
+independent of any caller business transaction and acquires Level 1 advisory lock before
+locking any `usage_ledger` or `system_limits` row.
+"""
+
+import hashlib
+import json
 import uuid
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from decimal import ROUND_CEILING, Decimal
 from typing import Literal
 
 from sqlalchemy import case, func, or_, select, text, update
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from app.core.errors import AppError
 from app.db.models import (
@@ -31,6 +49,17 @@ LOCK_NS_WORKSPACE = 2
 LOCK_NS_USER = 3
 
 ZERO_RUB = Decimal("0.0000")
+MAX_RUB_AMOUNT = Decimal("99999999.9999")
+MAX_INT32 = 2_147_483_647
+
+
+@dataclass(frozen=True, slots=True)
+class ReserveResult:
+    """Result of Circuit Breaker reserve() distinguishing new execution rights vs replay."""
+
+    ledger: UsageLedger
+    is_replayed: bool
+    can_execute: bool
 
 
 def _utc_day_start(now: datetime) -> datetime:
@@ -39,6 +68,87 @@ def _utc_day_start(now: datetime) -> datetime:
 
 def _utc_month_start(now: datetime) -> datetime:
     return now.astimezone(UTC).replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+
+
+def _validate_non_negative_int(value: int, field_name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise AppError(
+            status_code=400,
+            code="VALIDATION_ERROR",
+            message=f"Поле {field_name} должно быть целым числом.",
+        )
+    if value < 0 or value > MAX_INT32:
+        raise AppError(
+            status_code=400,
+            code="VALIDATION_ERROR",
+            message=f"Поле {field_name} должно быть в диапазоне от 0 до {MAX_INT32}.",
+        )
+    return value
+
+
+def _validate_positive_int(value: int | None, field_name: str) -> int:
+    if value is None or isinstance(value, bool) or not isinstance(value, int):
+        raise AppError(
+            status_code=400,
+            code="VALIDATION_ERROR",
+            message=f"Поле {field_name} должно быть положительным целым числом.",
+        )
+    if value <= 0 or value > MAX_INT32:
+        raise AppError(
+            status_code=400,
+            code="VALIDATION_ERROR",
+            message=f"Поле {field_name} должно быть в диапазоне от 1 до {MAX_INT32}.",
+        )
+    return value
+
+
+def _validate_non_negative_decimal(
+    value: Decimal,
+    field_name: str,
+    *,
+    max_value: Decimal = MAX_RUB_AMOUNT,
+) -> Decimal:
+    if isinstance(value, bool) or not isinstance(value, Decimal):
+        raise AppError(
+            status_code=400,
+            code="VALIDATION_ERROR",
+            message=f"Поле {field_name} должно быть числом Decimal.",
+        )
+    if not value.is_finite():
+        raise AppError(
+            status_code=400,
+            code="VALIDATION_ERROR",
+            message=f"Поле {field_name} не может быть NaN или Infinity.",
+        )
+    if value < Decimal("0") or value > max_value:
+        raise AppError(
+            status_code=400,
+            code="VALIDATION_ERROR",
+            message=f"Поле {field_name} должно быть в диапазоне от 0 до {max_value}.",
+        )
+    return value
+
+
+@asynccontextmanager
+async def _autonomous_financial_session(
+    session_or_factory: AsyncSession | async_sessionmaker[AsyncSession],
+) -> AsyncIterator[AsyncSession]:
+    """Open an independent transaction immune to outer business-session rollbacks."""
+    if isinstance(session_or_factory, async_sessionmaker):
+        factory = session_or_factory
+    else:
+        sync_bind = session_or_factory.get_bind()
+        async_engine = AsyncEngine(sync_bind.engine)
+        factory = async_sessionmaker(
+            bind=async_engine,
+            class_=AsyncSession,
+            expire_on_commit=False,
+            autoflush=False,
+        )
+
+    async with factory() as tx_session:
+        async with tx_session.begin():
+            yield tx_session
 
 
 def _effective_cost_expr():
@@ -57,6 +167,35 @@ def _effective_cost_expr():
     )
 
 
+def _build_request_fingerprint(
+    *,
+    provider_mode: str,
+    model_id: uuid.UUID,
+    operation_type: str,
+    estimated_prompt_tokens: int,
+    max_output_tokens: int | None,
+    units: int,
+    estimated_cost_rub: Decimal | None,
+    request_payload_hash: str | None,
+) -> str:
+    payload = {
+        "provider_mode": provider_mode,
+        "model_id": str(model_id),
+        "operation_type": operation_type,
+        "estimated_prompt_tokens": estimated_prompt_tokens,
+        "max_output_tokens": max_output_tokens,
+        "units": units,
+        "estimated_cost_rub": (
+            format_rub(quantize_rub(estimated_cost_rub))
+            if estimated_cost_rub is not None
+            else None
+        ),
+        "request_payload_hash": request_payload_hash,
+    }
+    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
 def estimate_max_cost_rub(
     model: ModelRecord,
     *,
@@ -66,32 +205,26 @@ def estimate_max_cost_rub(
 ) -> Decimal:
     """Compute conservative upper-bound reservation cost rounded up to 0.0001 RUB."""
     if model.modality == "text":
-        if estimated_prompt_tokens < 0:
-            raise AppError(
-                status_code=400,
-                code="VALIDATION_ERROR",
-                message="Количество входных токенов не может быть отрицательным.",
-            )
-        if max_output_tokens is None or max_output_tokens <= 0:
-            raise AppError(
-                status_code=400,
-                code="VALIDATION_ERROR",
-                message="Для текстовой модели требуется положительный max_output_tokens.",
-            )
-        raw_cost = (
-            Decimal(estimated_prompt_tokens) * model.input_price_per_1m_rub
-            + Decimal(max_output_tokens) * model.output_price_per_1m_rub
-        ) / Decimal("1000000")
-        return raw_cost.quantize(RUB_QUANT, rounding=ROUND_CEILING)
-
-    if units < 1:
-        raise AppError(
-            status_code=400,
-            code="VALIDATION_ERROR",
-            message="Количество единиц генерации должно быть >= 1.",
+        _validate_non_negative_int(estimated_prompt_tokens, "estimated_prompt_tokens")
+        validated_max_out = _validate_positive_int(max_output_tokens, "max_output_tokens")
+        input_price = _validate_non_negative_decimal(
+            model.input_price_per_1m_rub, "input_price_per_1m_rub"
         )
-    raw_cost = Decimal(units) * model.unit_price_rub
-    return raw_cost.quantize(RUB_QUANT, rounding=ROUND_CEILING)
+        output_price = _validate_non_negative_decimal(
+            model.output_price_per_1m_rub, "output_price_per_1m_rub"
+        )
+        raw_cost = (
+            Decimal(estimated_prompt_tokens) * input_price
+            + Decimal(validated_max_out) * output_price
+        ) / Decimal("1000000")
+        ceil_cost = raw_cost.quantize(RUB_QUANT, rounding=ROUND_CEILING)
+        return _validate_non_negative_decimal(ceil_cost, "estimated_cost_rub")
+
+    validated_units = _validate_positive_int(units, "units")
+    unit_price = _validate_non_negative_decimal(model.unit_price_rub, "unit_price_rub")
+    raw_cost = Decimal(validated_units) * unit_price
+    ceil_cost = raw_cost.quantize(RUB_QUANT, rounding=ROUND_CEILING)
+    return _validate_non_negative_decimal(ceil_cost, "estimated_cost_rub")
 
 
 def calculate_actual_cost_rub(
@@ -101,25 +234,62 @@ def calculate_actual_cost_rub(
     completion_tokens: int = 0,
     units: int = 0,
 ) -> Decimal:
-    """Compute final RUB cost using Model Registry pricing without float arithmetic."""
+    """Compute final RUB cost using Model Registry pricing after strict input validation."""
+    _validate_non_negative_int(prompt_tokens, "prompt_tokens")
+    _validate_non_negative_int(completion_tokens, "completion_tokens")
+    _validate_non_negative_int(units, "units")
+
     if model.modality == "text":
+        input_price = _validate_non_negative_decimal(
+            model.input_price_per_1m_rub, "input_price_per_1m_rub"
+        )
+        output_price = _validate_non_negative_decimal(
+            model.output_price_per_1m_rub, "output_price_per_1m_rub"
+        )
         raw_cost = (
-            Decimal(prompt_tokens) * model.input_price_per_1m_rub
-            + Decimal(completion_tokens) * model.output_price_per_1m_rub
+            Decimal(prompt_tokens) * input_price + Decimal(completion_tokens) * output_price
         ) / Decimal("1000000")
-        return quantize_rub(raw_cost)
-    raw_cost = Decimal(units) * model.unit_price_rub
-    return quantize_rub(raw_cost)
+        return _validate_non_negative_decimal(quantize_rub(raw_cost), "actual_cost_rub")
+
+    unit_price = _validate_non_negative_decimal(model.unit_price_rub, "unit_price_rub")
+    raw_cost = Decimal(units) * unit_price
+    return _validate_non_negative_decimal(quantize_rub(raw_cost), "actual_cost_rub")
 
 
-async def sweep_stale_reservations(
+async def _acquire_global_lock(session: AsyncSession) -> None:
+    """Acquire Level 1 global advisory transaction lock before any table row lock."""
+    await session.execute(
+        text("SELECT pg_advisory_xact_lock(:ns, :key)"),
+        {"ns": LOCK_NS_GLOBAL, "key": 1},
+    )
+
+
+async def _acquire_advisory_locks(
+    session: AsyncSession,
+    *,
+    workspace_id: uuid.UUID,
+    user_id: uuid.UUID,
+) -> None:
+    """Acquire PostgreSQL advisory locks in strict order: global -> workspace -> user."""
+    await _acquire_global_lock(session)
+    await session.execute(
+        text("SELECT pg_advisory_xact_lock(:ns, hashtext(CAST(:uid AS text)))"),
+        {"ns": LOCK_NS_WORKSPACE, "uid": str(workspace_id)},
+    )
+    await session.execute(
+        text("SELECT pg_advisory_xact_lock(:ns, hashtext(CAST(:uid AS text)))"),
+        {"ns": LOCK_NS_USER, "uid": str(user_id)},
+    )
+
+
+async def _sweep_stale_reservations_in_tx(
     session: AsyncSession,
     *,
     provider_mode: str,
     now: datetime,
     stale_minutes: int = 10,
 ) -> int:
-    """Move expired reserved entries to unknown_outcome while keeping reserved_cost_rub held."""
+    """Transition expired reserved rows to unknown_outcome inside an active locked tx."""
     cutoff = now - timedelta(minutes=stale_minutes)
     stmt = (
         update(UsageLedger)
@@ -138,30 +308,29 @@ async def sweep_stale_reservations(
                 UsageLedger.reconciliation_note, "reservation_ttl_expired"
             ),
         )
+        .execution_options(synchronize_session=False)
     )
     result = await session.execute(stmt)
     return int(result.rowcount or 0)
 
 
-async def _acquire_advisory_locks(
-    session: AsyncSession,
+async def sweep_stale_reservations(
+    session_or_factory: AsyncSession | async_sessionmaker[AsyncSession],
     *,
-    workspace_id: uuid.UUID,
-    user_id: uuid.UUID,
-) -> None:
-    """Acquire PostgreSQL advisory locks in strict order: global -> workspace -> user."""
-    await session.execute(
-        text("SELECT pg_advisory_xact_lock(:ns, :key)"),
-        {"ns": LOCK_NS_GLOBAL, "key": 1},
-    )
-    await session.execute(
-        text("SELECT pg_advisory_xact_lock(:ns, hashtext(CAST(:uid AS text)))"),
-        {"ns": LOCK_NS_WORKSPACE, "uid": str(workspace_id)},
-    )
-    await session.execute(
-        text("SELECT pg_advisory_xact_lock(:ns, hashtext(CAST(:uid AS text)))"),
-        {"ns": LOCK_NS_USER, "uid": str(user_id)},
-    )
+    provider_mode: str,
+    now: datetime | None = None,
+    stale_minutes: int = 10,
+) -> int:
+    """Sweep expired reservations into unknown_outcome in an autonomous locked transaction."""
+    current_time = now or datetime.now(UTC)
+    async with _autonomous_financial_session(session_or_factory) as tx_session:
+        await _acquire_global_lock(tx_session)
+        return await _sweep_stale_reservations_in_tx(
+            tx_session,
+            provider_mode=provider_mode,
+            now=current_time,
+            stale_minutes=stale_minutes,
+        )
 
 
 async def _get_system_limits(session: AsyncSession) -> SystemLimits:
@@ -235,7 +404,7 @@ async def _compute_spent_rub(
 
 
 async def reserve(
-    session: AsyncSession,
+    session_or_factory: AsyncSession | async_sessionmaker[AsyncSession],
     *,
     workspace_id: uuid.UUID,
     user_id: uuid.UUID,
@@ -247,12 +416,12 @@ async def reserve(
     max_output_tokens: int | None = None,
     units: int = 1,
     idempotency_key: str | None = None,
+    request_payload_hash: str | None = None,
     reference_id: uuid.UUID | None = None,
     stale_minutes: int = 10,
     now: datetime | None = None,
-    auto_commit: bool = True,
-) -> UsageLedger:
-    """Phase 1 (Reserve): lock global->workspace->user, validate idempotency & quotas."""
+) -> ReserveResult:
+    """Phase 1 (Reserve): atomically grant execution right or detect idempotent replay."""
     normalized_key: str | None = None
     if idempotency_key is not None:
         normalized_key = idempotency_key.strip()
@@ -263,26 +432,32 @@ async def reserve(
                 message="Idempotency-Key должен содержать от 1 до 128 символов.",
             )
 
-    if max_output_tokens is not None and max_output_tokens <= 0:
-        raise AppError(
-            status_code=400,
-            code="VALIDATION_ERROR",
-            message="max_output_tokens должен быть положительным целым числом.",
-        )
-
-    if estimated_cost_rub is not None and estimated_cost_rub < Decimal("0"):
-        raise AppError(
-            status_code=400,
-            code="VALIDATION_ERROR",
-            message="Оценочная стоимость не может быть отрицательной.",
-        )
+    _validate_non_negative_int(estimated_prompt_tokens, "estimated_prompt_tokens")
+    if max_output_tokens is not None:
+        _validate_positive_int(max_output_tokens, "max_output_tokens")
+    if estimated_cost_rub is not None:
+        _validate_non_negative_decimal(estimated_cost_rub, "estimated_cost_rub")
+    else:
+        _validate_positive_int(units, "units")
 
     current_time = now or datetime.now(UTC)
+    fingerprint = _build_request_fingerprint(
+        provider_mode=provider_mode,
+        model_id=model_id,
+        operation_type=operation_type,
+        estimated_prompt_tokens=estimated_prompt_tokens,
+        max_output_tokens=max_output_tokens,
+        units=units,
+        estimated_cost_rub=estimated_cost_rub,
+        request_payload_hash=request_payload_hash,
+    )
 
-    try:
-        await _acquire_advisory_locks(session, workspace_id=workspace_id, user_id=user_id)
+    async with _autonomous_financial_session(session_or_factory) as tx_session:
+        await _acquire_advisory_locks(
+            tx_session, workspace_id=workspace_id, user_id=user_id
+        )
 
-        limits = await _get_system_limits(session)
+        limits = await _get_system_limits(tx_session)
         if limits.emergency_stop:
             raise AppError(
                 status_code=503,
@@ -290,7 +465,7 @@ async def reserve(
                 message="Аварийная остановка платных вызовов активирована.",
             )
 
-        workspace = await session.get(Workspace, workspace_id)
+        workspace = await tx_session.get(Workspace, workspace_id)
         if workspace is None or not workspace.is_active:
             raise AppError(
                 status_code=403,
@@ -299,7 +474,7 @@ async def reserve(
             )
 
         member = (
-            await session.execute(
+            await tx_session.execute(
                 select(WorkspaceMember).where(
                     WorkspaceMember.workspace_id == workspace_id,
                     WorkspaceMember.user_id == user_id,
@@ -313,7 +488,7 @@ async def reserve(
                 message="Пользователь не состоит в данном рабочем пространстве.",
             )
 
-        user = await session.get(User, user_id)
+        user = await tx_session.get(User, user_id)
         if user is None or not user.is_active:
             raise AppError(
                 status_code=401,
@@ -321,7 +496,7 @@ async def reserve(
                 message="Учётная запись неактивна или не найдена.",
             )
 
-        model = await session.get(ModelRecord, model_id)
+        model = await tx_session.get(ModelRecord, model_id)
         if model is None or not model.is_enabled:
             raise AppError(
                 status_code=403,
@@ -349,7 +524,7 @@ async def reserve(
 
         if normalized_key is not None:
             existing = (
-                await session.execute(
+                await tx_session.execute(
                     select(UsageLedger)
                     .where(
                         UsageLedger.workspace_id == workspace_id,
@@ -360,26 +535,44 @@ async def reserve(
                 )
             ).scalar_one_or_none()
             if existing is not None:
-                same_params = (
-                    existing.model_id == model_id
-                    and existing.operation_type == operation_type
-                    and existing.max_output_tokens == max_output_tokens
-                    and existing.reserved_cost_rub == est
-                    and existing.provider_mode == provider_mode
-                )
-                if not same_params:
+                if existing.request_fingerprint != fingerprint:
                     raise AppError(
                         status_code=409,
                         code="IDEMPOTENCY_CONFLICT",
                         message="Ключ идемпотентности уже использован с другими параметрами.",
-                        details={"idempotency_key": normalized_key},
+                        details={
+                            "idempotency_key": normalized_key,
+                            "reason": "parameters_mismatch",
+                        },
                     )
-                if auto_commit:
-                    await session.commit()
-                return existing
+                if existing.status == "reserved":
+                    raise AppError(
+                        status_code=409,
+                        code="IDEMPOTENCY_CONFLICT",
+                        message="Операция с данным Idempotency-Key ещё выполняется.",
+                        details={
+                            "idempotency_key": normalized_key,
+                            "reason": "operation_in_progress",
+                            "status": existing.status,
+                            "ledger_id": str(existing.id),
+                        },
+                    )
+                if existing.status == "unknown_outcome":
+                    raise AppError(
+                        status_code=409,
+                        code="IDEMPOTENCY_CONFLICT",
+                        message="Операция с данным Idempotency-Key ожидает сверки результата.",
+                        details={
+                            "idempotency_key": normalized_key,
+                            "reason": "operation_outcome_unknown",
+                            "status": existing.status,
+                            "ledger_id": str(existing.id),
+                        },
+                    )
+                return ReserveResult(ledger=existing, is_replayed=True, can_execute=False)
 
-        await sweep_stale_reservations(
-            session,
+        await _sweep_stale_reservations_in_tx(
+            tx_session,
             provider_mode=provider_mode,
             now=current_time,
             stale_minutes=stale_minutes,
@@ -402,7 +595,7 @@ async def reserve(
         global_limit = quantize_rub(limits.global_budget_cap_rub)
 
         user_spent, workspace_spent, global_spent = await _compute_spent_rub(
-            session,
+            tx_session,
             provider_mode=provider_mode,
             now=current_time,
             user_id=user_id,
@@ -455,6 +648,7 @@ async def reserve(
             operation_type=operation_type,
             reference_id=reference_id,
             idempotency_key=normalized_key,
+            request_fingerprint=fingerprint,
             provider_mode=provider_mode,
             status="reserved",
             max_output_tokens=max_output_tokens,
@@ -467,28 +661,22 @@ async def reserve(
             expires_at=current_time + timedelta(minutes=stale_minutes),
             created_at=current_time,
         )
-        session.add(ledger)
-        await session.flush()
-        if auto_commit:
-            await session.commit()
-        return ledger
-    except Exception:
-        if auto_commit:
-            await session.rollback()
-        raise
+        tx_session.add(ledger)
+        await tx_session.flush()
+        return ReserveResult(ledger=ledger, is_replayed=False, can_execute=True)
 
 
 async def mark_unknown_outcome(
-    session: AsyncSession,
+    session_or_factory: AsyncSession | async_sessionmaker[AsyncSession],
     ledger_id: uuid.UUID,
     *,
     reason: str = "provider_timeout_or_network_error",
-    auto_commit: bool = True,
 ) -> UsageLedger:
     """Move reserved entry to unknown_outcome on timeout/network failure, keeping hold."""
-    try:
+    async with _autonomous_financial_session(session_or_factory) as tx_session:
+        await _acquire_global_lock(tx_session)
         ledger = (
-            await session.execute(
+            await tx_session.execute(
                 select(UsageLedger).where(UsageLedger.id == ledger_id).with_for_update()
             )
         ).scalar_one_or_none()
@@ -497,9 +685,7 @@ async def mark_unknown_outcome(
         if ledger.status == "unknown_outcome":
             if not ledger.reconciliation_note and reason:
                 ledger.reconciliation_note = reason
-            await session.flush()
-            if auto_commit:
-                await session.commit()
+            await tx_session.flush()
             return ledger
         if ledger.status != "reserved":
             raise AppError(
@@ -510,18 +696,12 @@ async def mark_unknown_outcome(
 
         ledger.status = "unknown_outcome"
         ledger.reconciliation_note = reason
-        await session.flush()
-        if auto_commit:
-            await session.commit()
+        await tx_session.flush()
         return ledger
-    except Exception:
-        if auto_commit:
-            await session.rollback()
-        raise
 
 
 async def settle(
-    session: AsyncSession,
+    session_or_factory: AsyncSession | async_sessionmaker[AsyncSession],
     ledger_id: uuid.UUID,
     *,
     prompt_tokens: int = 0,
@@ -531,13 +711,19 @@ async def settle(
     reference_id: uuid.UUID | None = None,
     reconciliation_note: str | None = None,
     now: datetime | None = None,
-    auto_commit: bool = True,
 ) -> UsageLedger:
-    """Phase 2a (Settle): finalize reserved or unknown_outcome entry and compute overage."""
+    """Phase 2a (Settle): validate inputs, finalize usage, and trigger live emergency_stop."""
+    _validate_non_negative_int(prompt_tokens, "prompt_tokens")
+    _validate_non_negative_int(completion_tokens, "completion_tokens")
+    _validate_non_negative_int(units, "units")
+    if actual_cost_rub is not None:
+        _validate_non_negative_decimal(actual_cost_rub, "actual_cost_rub")
+
     current_time = now or datetime.now(UTC)
-    try:
+    async with _autonomous_financial_session(session_or_factory) as tx_session:
+        await _acquire_global_lock(tx_session)
         ledger = (
-            await session.execute(
+            await tx_session.execute(
                 select(UsageLedger).where(UsageLedger.id == ledger_id).with_for_update()
             )
         ).scalar_one_or_none()
@@ -551,7 +737,7 @@ async def settle(
             )
 
         if actual_cost_rub is None:
-            model = await session.get(ModelRecord, ledger.model_id)
+            model = await tx_session.get(ModelRecord, ledger.model_id)
             if model is None:
                 raise AppError(status_code=404, code="NOT_FOUND", message="Модель не найдена.")
             final_cost = calculate_actual_cost_rub(
@@ -561,12 +747,6 @@ async def settle(
                 units=units,
             )
         else:
-            if actual_cost_rub < Decimal("0"):
-                raise AppError(
-                    status_code=400,
-                    code="VALIDATION_ERROR",
-                    message="Итоговая стоимость не может быть отрицательной.",
-                )
             final_cost = quantize_rub(actual_cost_rub)
 
         overage = max(ZERO_RUB, quantize_rub(final_cost - ledger.reserved_cost_rub))
@@ -583,50 +763,40 @@ async def settle(
         if reconciliation_note is not None:
             ledger.reconciliation_note = reconciliation_note
 
-        await session.flush()
+        await tx_session.flush()
 
         if ledger.provider_mode == "live":
-            await session.execute(
-                text("SELECT pg_advisory_xact_lock(:ns, :key)"),
-                {"ns": LOCK_NS_GLOBAL, "key": 1},
-            )
             limits = (
-                await session.execute(
+                await tx_session.execute(
                     select(SystemLimits).where(SystemLimits.id == 1).with_for_update()
                 )
             ).scalar_one_or_none()
             if limits is not None:
                 _, _, live_global_spent = await _compute_spent_rub(
-                    session,
+                    tx_session,
                     provider_mode="live",
                     now=current_time,
                 )
                 if live_global_spent >= quantize_rub(limits.global_budget_cap_rub):
                     limits.emergency_stop = True
 
-        await session.flush()
-        if auto_commit:
-            await session.commit()
+        await tx_session.flush()
         return ledger
-    except Exception:
-        if auto_commit:
-            await session.rollback()
-        raise
 
 
 async def release(
-    session: AsyncSession,
+    session_or_factory: AsyncSession | async_sessionmaker[AsyncSession],
     ledger_id: uuid.UUID,
     *,
     reason: str | None = None,
     now: datetime | None = None,
-    auto_commit: bool = True,
 ) -> UsageLedger:
     """Phase 2b (Release): release reserved budget on confirmed pre-generation refusal."""
     current_time = now or datetime.now(UTC)
-    try:
+    async with _autonomous_financial_session(session_or_factory) as tx_session:
+        await _acquire_global_lock(tx_session)
         ledger = (
-            await session.execute(
+            await tx_session.execute(
                 select(UsageLedger).where(UsageLedger.id == ledger_id).with_for_update()
             )
         ).scalar_one_or_none()
@@ -646,23 +816,16 @@ async def release(
         if reason is not None:
             ledger.reconciliation_note = reason
 
-        await session.flush()
-        if auto_commit:
-            await session.commit()
+        await tx_session.flush()
         return ledger
-    except Exception:
-        if auto_commit:
-            await session.rollback()
-        raise
 
 
 async def reconcile_release(
-    session: AsyncSession,
+    session_or_factory: AsyncSession | async_sessionmaker[AsyncSession],
     ledger_id: uuid.UUID,
     *,
     reconciliation_note: str,
     now: datetime | None = None,
-    auto_commit: bool = True,
 ) -> UsageLedger:
     """Explicitly release an unknown_outcome entry after verified provider reconciliation."""
     note = reconciliation_note.strip()
@@ -674,9 +837,10 @@ async def reconcile_release(
         )
 
     current_time = now or datetime.now(UTC)
-    try:
+    async with _autonomous_financial_session(session_or_factory) as tx_session:
+        await _acquire_global_lock(tx_session)
         ledger = (
-            await session.execute(
+            await tx_session.execute(
                 select(UsageLedger).where(UsageLedger.id == ledger_id).with_for_update()
             )
         ).scalar_one_or_none()
@@ -695,14 +859,8 @@ async def reconcile_release(
         ledger.reconciliation_note = note
         ledger.settled_at = current_time
 
-        await session.flush()
-        if auto_commit:
-            await session.commit()
+        await tx_session.flush()
         return ledger
-    except Exception:
-        if auto_commit:
-            await session.rollback()
-        raise
 
 
 async def get_user_limits_summary(
@@ -712,14 +870,9 @@ async def get_user_limits_summary(
     provider_mode: str,
     stale_minutes: int = 10,
 ) -> LimitsSummary:
-    """Return user and global spending summary for GET /api/v1/auth/me."""
+    """Read-only user and global spending summary for GET /api/v1/auth/me (no writes)."""
+    _ = stale_minutes
     now = datetime.now(UTC)
-    await sweep_stale_reservations(
-        session,
-        provider_mode=provider_mode,
-        now=now,
-        stale_minutes=stale_minutes,
-    )
     limits = await _get_system_limits(session)
     user_limit = quantize_rub(
         user.daily_limit_rub
@@ -753,14 +906,9 @@ async def get_workspace_usage_dashboard(
     period: str = "current_month",
     stale_minutes: int = 10,
 ) -> WorkspaceUsageResponse:
-    """Return workspace usage dashboard matching GET /api/v1/workspaces/{id}/usage."""
+    """Read-only workspace usage dashboard for GET /api/v1/workspaces/{id}/usage."""
+    _ = stale_minutes
     now = datetime.now(UTC)
-    await sweep_stale_reservations(
-        session,
-        provider_mode=provider_mode,
-        now=now,
-        stale_minutes=stale_minutes,
-    )
     limits = await _get_system_limits(session)
 
     user_limit = quantize_rub(

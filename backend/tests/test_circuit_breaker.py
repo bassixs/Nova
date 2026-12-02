@@ -1,18 +1,28 @@
-"""Tests for 3-level Circuit Breaker, Reserve->Settle/Release, mock/live isolation, and races."""
+"""Tests for 3-level Circuit Breaker, BUG-001..004 regressions, and mock/live isolation."""
 
 import asyncio
+import uuid
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 
 import pytest
 from httpx import AsyncClient
-from sqlalchemy import select
+from sqlalchemy import select, text
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.config import Settings
 from app.core.errors import AppError
 from app.core.security import hash_password
-from app.db.models import ModelRecord, SystemLimits, UsageLedger, User, Workspace, WorkspaceMember
+from app.db.models import (
+    Chat,
+    ModelRecord,
+    SystemLimits,
+    UsageLedger,
+    User,
+    Workspace,
+    WorkspaceMember,
+)
 from app.services import circuit_breaker
 
 
@@ -63,7 +73,7 @@ async def test_reserve_settle_release_and_stale_sweep(
     assert exc_video.value.code == "FEATURE_DISABLED"
 
     # Reserve -> Settle computes exact cost from Model Registry
-    ledger1 = await circuit_breaker.reserve(
+    res1 = await circuit_breaker.reserve(
         db_session,
         workspace_id=ws_id,
         user_id=user_id,
@@ -72,6 +82,9 @@ async def test_reserve_settle_release_and_stale_sweep(
         estimated_cost_rub=Decimal("5.0000"),
         provider_mode="mock",
     )
+    assert res1.can_execute is True
+    assert res1.is_replayed is False
+    ledger1 = res1.ledger
     assert ledger1.status == "reserved"
 
     # 1000 input @ 15/1M + 500 output @ 60/1M = 0.015 + 0.030 = 0.0450 RUB
@@ -86,7 +99,7 @@ async def test_reserve_settle_release_and_stale_sweep(
     assert settled.settled_at is not None
 
     # Reserve -> Release sets actual_cost_rub = 0 and frees quota
-    ledger2 = await circuit_breaker.reserve(
+    res2 = await circuit_breaker.reserve(
         db_session,
         workspace_id=ws_id,
         user_id=user_id,
@@ -95,13 +108,13 @@ async def test_reserve_settle_release_and_stale_sweep(
         estimated_cost_rub=Decimal("10.0000"),
         provider_mode="mock",
     )
-    released = await circuit_breaker.release(db_session, ledger2.id)
+    released = await circuit_breaker.release(db_session, res2.ledger.id)
     assert released.status == "released"
     assert released.actual_cost_rub == Decimal("0.0000")
 
     # Stale reservation (>10 minutes) moves to unknown_outcome and keeps holding quota
     stale_time = datetime.now(UTC) - timedelta(minutes=15)
-    stale_ledger = await circuit_breaker.reserve(
+    stale_res = await circuit_breaker.reserve(
         db_session,
         workspace_id=ws_id,
         user_id=user_id,
@@ -111,18 +124,12 @@ async def test_reserve_settle_release_and_stale_sweep(
         provider_mode="mock",
         now=stale_time,
     )
-    stale_id = stale_ledger.id
-    # A small reserve commits the sweep: 99.0000 moves to unknown_outcome (not released)
-    small_ledger = await circuit_breaker.reserve(
+    stale_id = stale_res.ledger.id
+    swept = await circuit_breaker.sweep_stale_reservations(
         db_session,
-        workspace_id=ws_id,
-        user_id=user_id,
-        model_id=text_model_id,
-        operation_type="chat",
-        estimated_cost_rub=Decimal("0.5000"),
         provider_mode="mock",
     )
-    assert small_ledger.status == "reserved"
+    assert swept == 1
 
     refreshed_stale = await db_session.get(UsageLedger, stale_id, populate_existing=True)
     assert refreshed_stale is not None
@@ -153,7 +160,7 @@ async def test_reserve_settle_release_and_stale_sweep(
     assert reconciled.status == "released"
     assert reconciled.actual_cost_rub == Decimal("0.0000")
 
-    fresh_ledger = await circuit_breaker.reserve(
+    fresh_res = await circuit_breaker.reserve(
         db_session,
         workspace_id=ws_id,
         user_id=user_id,
@@ -162,7 +169,8 @@ async def test_reserve_settle_release_and_stale_sweep(
         estimated_cost_rub=Decimal("99.0000"),
         provider_mode="mock",
     )
-    assert fresh_ledger.status == "reserved"
+    assert fresh_res.can_execute is True
+    assert fresh_res.ledger.status == "reserved"
 
 
 async def test_three_level_limits_override_and_emergency_stop(
@@ -276,7 +284,6 @@ async def test_three_level_limits_override_and_emergency_stop(
     db_session.add(
         WorkspaceMember(workspace_id=other_ws.id, user_id=other_user.id, role="admin")
     )
-    # Record 2490.0000 settled spend by other_user in mock mode
     db_session.add(
         UsageLedger(
             workspace_id=other_ws.id,
@@ -334,7 +341,6 @@ async def test_mock_and_live_modes_are_strictly_isolated(
         db_session, test_settings.seed_admin_login
     )
 
-    # Saturate entire 2500.0000 global budget in LIVE mode
     db_session.add(
         UsageLedger(
             workspace_id=ws.id,
@@ -350,8 +356,7 @@ async def test_mock_and_live_modes_are_strictly_isolated(
     )
     await db_session.commit()
 
-    # MOCK mode must remain completely unaffected and allow reserving within mock limits
-    mock_ledger = await circuit_breaker.reserve(
+    mock_res = await circuit_breaker.reserve(
         db_session,
         workspace_id=ws.id,
         user_id=user.id,
@@ -360,10 +365,10 @@ async def test_mock_and_live_modes_are_strictly_isolated(
         estimated_cost_rub=Decimal("50.0000"),
         provider_mode="mock",
     )
-    assert mock_ledger.status == "reserved"
-    assert mock_ledger.provider_mode == "mock"
+    assert mock_res.can_execute is True
+    assert mock_res.ledger.status == "reserved"
+    assert mock_res.ledger.provider_mode == "mock"
 
-    # LIVE mode is blocked at user/global cap
     with pytest.raises(AppError) as exc_live:
         await circuit_breaker.reserve(
             db_session,
@@ -390,22 +395,22 @@ async def test_concurrent_reservations_prevent_race_conditions(
     await db_session.commit()
 
     async def attempt_reserve() -> str:
-        async with session_factory() as s:
-            try:
-                await circuit_breaker.reserve(
-                    s,
-                    workspace_id=ws.id,
-                    user_id=user.id,
-                    model_id=text_model.id,
-                    operation_type="chat",
-                    estimated_cost_rub=Decimal("3.0000"),
-                    provider_mode="mock",
-                )
-                return "ok"
-            except AppError as exc:
-                if exc.code == "LIMIT_EXCEEDED_USER":
-                    return "429"
-                raise
+        try:
+            res = await circuit_breaker.reserve(
+                session_factory,
+                workspace_id=ws.id,
+                user_id=user.id,
+                model_id=text_model.id,
+                operation_type="chat",
+                estimated_cost_rub=Decimal("3.0000"),
+                provider_mode="mock",
+            )
+            assert res.can_execute is True
+            return "ok"
+        except AppError as exc:
+            if exc.code == "LIMIT_EXCEEDED_USER":
+                return "429"
+            raise
 
     results = await asyncio.gather(*(attempt_reserve() for _ in range(10)))
     assert results.count("ok") == 3
@@ -442,32 +447,34 @@ async def test_usage_dashboard_endpoint_aggregates_current_mode(
         db_session, test_settings.seed_admin_login
     )
 
-    # Reserve and settle 1 text + 1 image in mock, plus 1 unrelated live entry
-    l1 = await circuit_breaker.reserve(
-        db_session,
-        workspace_id=ws.id,
-        user_id=user.id,
-        model_id=text_model.id,
-        operation_type="chat",
-        estimated_cost_rub=Decimal("5.0000"),
-        provider_mode="mock",
-    )
+    l1 = (
+        await circuit_breaker.reserve(
+            db_session,
+            workspace_id=ws.id,
+            user_id=user.id,
+            model_id=text_model.id,
+            operation_type="chat",
+            estimated_cost_rub=Decimal("5.0000"),
+            provider_mode="mock",
+        )
+    ).ledger
     await circuit_breaker.settle(
         db_session, l1.id, prompt_tokens=100000, completion_tokens=50000
-    )  # 1.5 + 3.0 = 4.5000
-
-    l2 = await circuit_breaker.reserve(
-        db_session,
-        workspace_id=ws.id,
-        user_id=user.id,
-        model_id=image_model.id,
-        operation_type="image",
-        estimated_cost_rub=Decimal("1.5000"),
-        provider_mode="mock",
     )
-    await circuit_breaker.settle(db_session, l2.id, units=1)  # 1.5000
 
-    # Live entry must be ignored in mock dashboard
+    l2 = (
+        await circuit_breaker.reserve(
+            db_session,
+            workspace_id=ws.id,
+            user_id=user.id,
+            model_id=image_model.id,
+            operation_type="image",
+            estimated_cost_rub=Decimal("1.5000"),
+            provider_mode="mock",
+        )
+    ).ledger
+    await circuit_breaker.settle(db_session, l2.id, units=1)
+
     db_session.add(
         UsageLedger(
             workspace_id=ws.id,
@@ -522,7 +529,6 @@ async def test_conservative_estimate_max_cost_rub_and_reserve_expires_at(
     user_id, ws_id = user.id, ws.id
     text_model_id, image_model_id = text_model.id, image_model.id
 
-    # Text: 2000 * 15/1M + 4000 * 60/1M = 0.0300 + 0.2400 = 0.2700 RUB
     expected_text = circuit_breaker.estimate_max_cost_rub(
         text_model,
         estimated_prompt_tokens=2000,
@@ -530,7 +536,6 @@ async def test_conservative_estimate_max_cost_rub_and_reserve_expires_at(
     )
     assert expected_text == Decimal("0.2700")
 
-    # Small fractional text cost rounds UP conservatively (ROUND_CEILING)
     ceil_cost = circuit_breaker.estimate_max_cost_rub(
         text_model,
         estimated_prompt_tokens=1,
@@ -538,12 +543,11 @@ async def test_conservative_estimate_max_cost_rub_and_reserve_expires_at(
     )
     assert ceil_cost == Decimal("0.0001")
 
-    # Image: 2 units * 1.5000 = 3.0000 RUB
     expected_image = circuit_breaker.estimate_max_cost_rub(image_model, units=2)
     assert expected_image == Decimal("3.0000")
 
     now = datetime.now(UTC)
-    text_ledger = await circuit_breaker.reserve(
+    text_res = await circuit_breaker.reserve(
         db_session,
         workspace_id=ws_id,
         user_id=user_id,
@@ -555,11 +559,12 @@ async def test_conservative_estimate_max_cost_rub_and_reserve_expires_at(
         stale_minutes=10,
         now=now,
     )
-    assert text_ledger.reserved_cost_rub == Decimal("0.2700")
-    assert text_ledger.max_output_tokens == 4000
-    assert text_ledger.expires_at == now + timedelta(minutes=10)
+    assert text_res.can_execute is True
+    assert text_res.ledger.reserved_cost_rub == Decimal("0.2700")
+    assert text_res.ledger.max_output_tokens == 4000
+    assert text_res.ledger.expires_at == now + timedelta(minutes=10)
 
-    img_ledger = await circuit_breaker.reserve(
+    img_res = await circuit_breaker.reserve(
         db_session,
         workspace_id=ws_id,
         user_id=user_id,
@@ -569,46 +574,64 @@ async def test_conservative_estimate_max_cost_rub_and_reserve_expires_at(
         units=2,
         now=now,
     )
-    assert img_ledger.reserved_cost_rub == Decimal("3.0000")
+    assert img_res.ledger.reserved_cost_rub == Decimal("3.0000")
 
 
-async def test_idempotency_key_returns_existing_and_detects_conflict(
+async def test_bug001_idempotency_prevents_double_provider_execution(
     db_session: AsyncSession,
+    session_factory: async_sessionmaker[AsyncSession],
     test_settings: Settings,
 ) -> None:
+    """BUG-001 regression: single execution right, in-flight/unknown 409, collision 409."""
     user, ws, text_model, image_model, _ = await _get_admin_context(
         db_session, test_settings.seed_admin_login
     )
     user_id, ws_id = user.id, ws.id
     text_model_id, image_model_id = text_model.id, image_model.id
 
-    first = await circuit_breaker.reserve(
-        db_session,
-        workspace_id=ws_id,
-        user_id=user_id,
-        model_id=text_model_id,
-        operation_type="chat",
-        provider_mode="mock",
-        estimated_prompt_tokens=1000,
-        max_output_tokens=2000,
-        idempotency_key="retry-key-001",
-    )
-    first_id = first.id
-    second = await circuit_breaker.reserve(
-        db_session,
-        workspace_id=ws_id,
-        user_id=user_id,
-        model_id=text_model_id,
-        operation_type="chat",
-        provider_mode="mock",
-        estimated_prompt_tokens=1000,
-        max_output_tokens=2000,
-        idempotency_key="retry-key-001",
-    )
-    assert second.id == first_id
+    # 1) Concurrent 10-way race with identical idempotency_key: only 1 gets execution right
+    async def race_call() -> str:
+        try:
+            res = await circuit_breaker.reserve(
+                session_factory,
+                workspace_id=ws_id,
+                user_id=user_id,
+                model_id=text_model_id,
+                operation_type="chat",
+                provider_mode="mock",
+                estimated_prompt_tokens=10,
+                max_output_tokens=1000,
+                idempotency_key="race-inflight-key",
+            )
+            return "execute" if res.can_execute else "replay"
+        except AppError as exc:
+            if exc.code == "IDEMPOTENCY_CONFLICT":
+                return exc.details.get("reason", "conflict")
+            raise
 
-    # Different parameters with same idempotency_key -> 409 IDEMPOTENCY_CONFLICT
-    with pytest.raises(AppError) as exc_conflict:
+    race_results = await asyncio.gather(*(race_call() for _ in range(10)))
+    assert race_results.count("execute") == 1
+    assert race_results.count("operation_in_progress") == 9
+
+    # 2) Same rounded cost (0.0602 RUB) but different prompt tokens (10 vs 12) -> 409 conflict
+    with pytest.raises(AppError) as exc_collision:
+        await circuit_breaker.reserve(
+            db_session,
+            workspace_id=ws_id,
+            user_id=user_id,
+            model_id=text_model_id,
+            operation_type="chat",
+            provider_mode="mock",
+            estimated_prompt_tokens=12,
+            max_output_tokens=1000,
+            idempotency_key="race-inflight-key",
+        )
+    assert exc_collision.value.status_code == 409
+    assert exc_collision.value.code == "IDEMPOTENCY_CONFLICT"
+    assert exc_collision.value.details["reason"] == "parameters_mismatch"
+
+    # 3) Different model/params -> 409 IDEMPOTENCY_CONFLICT
+    with pytest.raises(AppError) as exc_diff_model:
         await circuit_breaker.reserve(
             db_session,
             workspace_id=ws_id,
@@ -617,12 +640,88 @@ async def test_idempotency_key_returns_existing_and_detects_conflict(
             operation_type="image",
             provider_mode="mock",
             units=1,
-            idempotency_key="retry-key-001",
+            idempotency_key="race-inflight-key",
         )
-    assert exc_conflict.value.status_code == 409
-    assert exc_conflict.value.code == "IDEMPOTENCY_CONFLICT"
+    assert exc_diff_model.value.status_code == 409
+    assert exc_diff_model.value.code == "IDEMPOTENCY_CONFLICT"
 
-    # Different user in same workspace can use the same key independently
+    # Fetch the winning ledger row
+    winning = (
+        await db_session.execute(
+            select(UsageLedger).where(
+                UsageLedger.workspace_id == ws_id,
+                UsageLedger.user_id == user_id,
+                UsageLedger.idempotency_key == "race-inflight-key",
+            )
+        )
+    ).scalar_one()
+
+    # 4) In unknown_outcome, duplicate retry with same params must also return 409 conflict
+    await circuit_breaker.mark_unknown_outcome(db_session, winning.id, reason="timeout")
+    with pytest.raises(AppError) as exc_unknown:
+        await circuit_breaker.reserve(
+            db_session,
+            workspace_id=ws_id,
+            user_id=user_id,
+            model_id=text_model_id,
+            operation_type="chat",
+            provider_mode="mock",
+            estimated_prompt_tokens=10,
+            max_output_tokens=1000,
+            idempotency_key="race-inflight-key",
+        )
+    assert exc_unknown.value.status_code == 409
+    assert exc_unknown.value.code == "IDEMPOTENCY_CONFLICT"
+    assert exc_unknown.value.details["reason"] == "operation_outcome_unknown"
+
+    # 5) Once settled, repeat request returns replay with can_execute=False (never re-runs provider)
+    await circuit_breaker.settle(
+        db_session, winning.id, prompt_tokens=10, completion_tokens=500
+    )
+    replay_settled = await circuit_breaker.reserve(
+        db_session,
+        workspace_id=ws_id,
+        user_id=user_id,
+        model_id=text_model_id,
+        operation_type="chat",
+        provider_mode="mock",
+        estimated_prompt_tokens=10,
+        max_output_tokens=1000,
+        idempotency_key="race-inflight-key",
+    )
+    assert replay_settled.ledger.id == winning.id
+    assert replay_settled.is_replayed is True
+    assert replay_settled.can_execute is False
+
+    # 6) Once released, repeat request also returns replay with can_execute=False
+    rel_res = await circuit_breaker.reserve(
+        db_session,
+        workspace_id=ws_id,
+        user_id=user_id,
+        model_id=text_model_id,
+        operation_type="chat",
+        provider_mode="mock",
+        estimated_prompt_tokens=10,
+        max_output_tokens=500,
+        idempotency_key="released-key-1",
+    )
+    await circuit_breaker.release(db_session, rel_res.ledger.id, reason="validation_error")
+    replay_released = await circuit_breaker.reserve(
+        db_session,
+        workspace_id=ws_id,
+        user_id=user_id,
+        model_id=text_model_id,
+        operation_type="chat",
+        provider_mode="mock",
+        estimated_prompt_tokens=10,
+        max_output_tokens=500,
+        idempotency_key="released-key-1",
+    )
+    assert replay_released.ledger.id == rel_res.ledger.id
+    assert replay_released.is_replayed is True
+    assert replay_released.can_execute is False
+
+    # 7) Independent user in same workspace can reuse the same idempotency_key
     second_user = User(
         login="second_idem_user",
         display_name="Second User",
@@ -633,18 +732,255 @@ async def test_idempotency_key_returns_existing_and_detects_conflict(
     db_session.add(WorkspaceMember(workspace_id=ws_id, user_id=second_user.id, role="member"))
     await db_session.commit()
 
-    other_ledger = await circuit_breaker.reserve(
+    other_res = await circuit_breaker.reserve(
         db_session,
         workspace_id=ws_id,
         user_id=second_user.id,
         model_id=text_model_id,
         operation_type="chat",
         provider_mode="mock",
-        estimated_prompt_tokens=1000,
-        max_output_tokens=2000,
-        idempotency_key="retry-key-001",
+        estimated_prompt_tokens=10,
+        max_output_tokens=1000,
+        idempotency_key="race-inflight-key",
     )
-    assert other_ledger.id != first_id
+    assert other_res.can_execute is True
+    assert other_res.ledger.id != winning.id
+
+
+async def test_bug002_strict_validation_rejects_negative_nan_infinity_and_preserves_hold(
+    db_session: AsyncSession,
+    session_factory: async_sessionmaker[AsyncSession],
+    test_settings: Settings,
+) -> None:
+    """BUG-002 regression: reject negative, NaN, Infinity, bool, overflow; keep reserve held."""
+    user, ws, text_model, _, _ = await _get_admin_context(
+        db_session, test_settings.seed_admin_login
+    )
+    user_id, ws_id, text_model_id = user.id, ws.id, text_model.id
+
+    invalid_reserve_kwargs = [
+        {"estimated_cost_rub": Decimal("-1.0000")},
+        {"estimated_cost_rub": Decimal("NaN")},
+        {"estimated_cost_rub": Decimal("Infinity")},
+        {"estimated_cost_rub": Decimal("-Infinity")},
+        {"estimated_cost_rub": Decimal("100000000.0000")},
+        {"estimated_prompt_tokens": -5, "max_output_tokens": 100},
+        {"estimated_prompt_tokens": True, "max_output_tokens": 100},
+        {"estimated_prompt_tokens": 10, "max_output_tokens": 0},
+        {"estimated_prompt_tokens": 10, "max_output_tokens": -10},
+        {"estimated_prompt_tokens": 10, "max_output_tokens": 2_147_483_648},
+    ]
+    for kwargs in invalid_reserve_kwargs:
+        with pytest.raises(AppError) as exc:
+            await circuit_breaker.reserve(
+                db_session,
+                workspace_id=ws_id,
+                user_id=user_id,
+                model_id=text_model_id,
+                operation_type="chat",
+                provider_mode="mock",
+                **kwargs,
+            )
+        assert exc.value.status_code == 400
+        assert exc.value.code == "VALIDATION_ERROR"
+
+    # Reserve 60.0000 RUB and attempt invalid settle() payloads -> hold MUST stay intact
+    held = (
+        await circuit_breaker.reserve(
+            db_session,
+            workspace_id=ws_id,
+            user_id=user_id,
+            model_id=text_model_id,
+            operation_type="chat",
+            provider_mode="mock",
+            estimated_cost_rub=Decimal("60.0000"),
+        )
+    ).ledger
+
+    invalid_settle_kwargs = [
+        {"prompt_tokens": -1_000_000, "completion_tokens": 10},
+        {"prompt_tokens": 10, "completion_tokens": -1_000_000},
+        {"units": -10},
+        {"prompt_tokens": True},
+        {"actual_cost_rub": Decimal("-5.0000")},
+        {"actual_cost_rub": Decimal("NaN")},
+        {"actual_cost_rub": Decimal("Infinity")},
+        {"actual_cost_rub": Decimal("-Infinity")},
+        {"actual_cost_rub": Decimal("100000000.0000")},
+    ]
+    for kwargs in invalid_settle_kwargs:
+        with pytest.raises(AppError) as exc_s:
+            await circuit_breaker.settle(db_session, held.id, **kwargs)
+        assert exc_s.value.status_code == 400
+        assert exc_s.value.code == "VALIDATION_ERROR"
+
+    # Reservation must remain 'reserved' (never auto-released on bad provider data)
+    still_held = await db_session.get(UsageLedger, held.id, populate_existing=True)
+    assert still_held is not None
+    assert still_held.status == "reserved"
+    assert still_held.actual_cost_rub == Decimal("0.0000")
+
+    # Quota remains blocked by the 60.0000 RUB hold
+    with pytest.raises(AppError) as exc_quota:
+        await circuit_breaker.reserve(
+            db_session,
+            workspace_id=ws_id,
+            user_id=user_id,
+            model_id=text_model_id,
+            operation_type="chat",
+            provider_mode="mock",
+            estimated_cost_rub=Decimal("45.0000"),
+        )
+    assert exc_quota.value.status_code == 429
+
+    # DB-level CHECK constraints block raw negative values even outside ORM
+    async with session_factory() as raw_s:
+        with pytest.raises(IntegrityError):
+            await raw_s.execute(
+                text("UPDATE usage_ledger SET actual_cost_rub = -1 WHERE id = :id"),
+                {"id": held.id},
+            )
+            await raw_s.commit()
+
+
+async def test_bug003_no_deadlock_under_concurrent_settle_reserve_sweep_live(
+    db_session: AsyncSession,
+    session_factory: async_sessionmaker[AsyncSession],
+    test_settings: Settings,
+) -> None:
+    """BUG-003 regression: zero AB-BA deadlocks under concurrent live settle/reserve/sweep."""
+    user, ws, text_model, _, _ = await _get_admin_context(
+        db_session, test_settings.seed_admin_login
+    )
+    user.daily_limit_rub = Decimal("2000.0000")
+    ws.monthly_limit_rub = Decimal("2000.0000")
+    await db_session.commit()
+
+    stale_time = datetime.now(UTC) - timedelta(minutes=20)
+    expired_ids: list[uuid.UUID] = []
+    for _ in range(6):
+        res = await circuit_breaker.reserve(
+            session_factory,
+            workspace_id=ws.id,
+            user_id=user.id,
+            model_id=text_model.id,
+            operation_type="chat",
+            provider_mode="live",
+            estimated_cost_rub=Decimal("10.0000"),
+            now=stale_time,
+        )
+        expired_ids.append(res.ledger.id)
+
+    async def do_settle(lid: uuid.UUID) -> str:
+        await circuit_breaker.settle(
+            session_factory, lid, prompt_tokens=1000, completion_tokens=500
+        )
+        return "settled"
+
+    async def do_reserve() -> str:
+        r = await circuit_breaker.reserve(
+            session_factory,
+            workspace_id=ws.id,
+            user_id=user.id,
+            model_id=text_model.id,
+            operation_type="chat",
+            provider_mode="live",
+            estimated_cost_rub=Decimal("5.0000"),
+        )
+        return f"reserved:{r.ledger.id}"
+
+    async def do_sweep() -> str:
+        count = await circuit_breaker.sweep_stale_reservations(
+            session_factory, provider_mode="live"
+        )
+        return f"swept:{count}"
+
+    async def do_mark_and_reconcile(lid: uuid.UUID) -> str:
+        try:
+            await circuit_breaker.mark_unknown_outcome(
+                session_factory, lid, reason="timeout_race"
+            )
+            await circuit_breaker.reconcile_release(
+                session_factory, lid, reconciliation_note="reconciled_after_race"
+            )
+            return "reconciled"
+        except AppError as exc:
+            if exc.code == "CONFLICT":
+                return "conflict"
+            raise
+
+    tasks = [
+        do_settle(expired_ids[0]),
+        do_settle(expired_ids[1]),
+        do_settle(expired_ids[2]),
+        do_sweep(),
+        do_reserve(),
+        do_reserve(),
+        do_mark_and_reconcile(expired_ids[3]),
+        do_mark_and_reconcile(expired_ids[4]),
+        do_sweep(),
+        do_settle(expired_ids[5]),
+    ]
+    outcomes = await asyncio.gather(*tasks)
+    assert outcomes.count("settled") == 4
+    assert sum(1 for o in outcomes if o.startswith("reserved:")) == 2
+
+
+async def test_bug004_autonomous_settle_and_emergency_stop_survive_outer_rollback(
+    db_session: AsyncSession,
+    session_factory: async_sessionmaker[AsyncSession],
+    test_settings: Settings,
+) -> None:
+    """BUG-004 regression: settled spend and emergency_stop survive outer session rollback."""
+    user, ws, text_model, _, _ = await _get_admin_context(
+        db_session, test_settings.seed_admin_login
+    )
+    user.daily_limit_rub = Decimal("3000.0000")
+    ws.monthly_limit_rub = Decimal("3000.0000")
+    await db_session.commit()
+
+    live_res = await circuit_breaker.reserve(
+        db_session,
+        workspace_id=ws.id,
+        user_id=user.id,
+        model_id=text_model.id,
+        operation_type="chat",
+        provider_mode="live",
+        estimated_cost_rub=Decimal("2495.0000"),
+    )
+    live_id = live_res.ledger.id
+
+    # Begin an outer business transaction (e.g. saving chat metadata) that fails and rolls back
+    outer_chat = Chat(
+        workspace_id=ws.id,
+        user_id=user.id,
+        model_id=text_model.id,
+        title="Should roll back",
+    )
+    db_session.add(outer_chat)
+    await db_session.flush()
+    chat_id = outer_chat.id
+
+    settled = await circuit_breaker.settle(
+        db_session, live_id, actual_cost_rub=Decimal("2500.0000")
+    )
+    assert settled.status == "settled"
+    assert settled.overage_rub == Decimal("5.0000")
+
+    # Simulate outer business transaction failure and rollback
+    await db_session.rollback()
+
+    # Verify in a completely fresh session: outer chat rolled back, settle & emergency_stop survived
+    async with session_factory() as verify_session:
+        assert await verify_session.get(Chat, chat_id) is None
+        persisted_ledger = await verify_session.get(UsageLedger, live_id)
+        persisted_limits = await verify_session.get(SystemLimits, 1)
+        assert persisted_ledger is not None
+        assert persisted_ledger.status == "settled"
+        assert persisted_ledger.actual_cost_rub == Decimal("2500.0000")
+        assert persisted_ledger.overage_rub == Decimal("5.0000")
+        assert persisted_limits is not None
+        assert persisted_limits.emergency_stop is True
 
 
 async def test_mark_unknown_outcome_late_settle_overage_and_double_finalization_blocked(
@@ -656,18 +992,19 @@ async def test_mark_unknown_outcome_late_settle_overage_and_double_finalization_
     )
     user_id, ws_id, text_model_id = user.id, ws.id, text_model.id
 
-    ledger = await circuit_breaker.reserve(
-        db_session,
-        workspace_id=ws_id,
-        user_id=user_id,
-        model_id=text_model_id,
-        operation_type="chat",
-        provider_mode="mock",
-        estimated_cost_rub=Decimal("60.0000"),
-    )
+    ledger = (
+        await circuit_breaker.reserve(
+            db_session,
+            workspace_id=ws_id,
+            user_id=user_id,
+            model_id=text_model_id,
+            operation_type="chat",
+            provider_mode="mock",
+            estimated_cost_rub=Decimal("60.0000"),
+        )
+    ).ledger
     ledger_id = ledger.id
 
-    # Simulate HTTP timeout -> unknown_outcome holds reserved_cost_rub (60.0000)
     unknown = await circuit_breaker.mark_unknown_outcome(
         db_session, ledger_id, reason="http_read_timeout"
     )
@@ -675,7 +1012,6 @@ async def test_mark_unknown_outcome_late_settle_overage_and_double_finalization_
     assert unknown.reconciliation_note == "http_read_timeout"
     assert unknown.settled_at is None
 
-    # Another 50.0000 reserve must fail (60 + 50 > 100 user daily limit)
     with pytest.raises(AppError) as exc_held:
         await circuit_breaker.reserve(
             db_session,
@@ -689,13 +1025,11 @@ async def test_mark_unknown_outcome_late_settle_overage_and_double_finalization_
     assert exc_held.value.status_code == 429
     assert exc_held.value.code == "LIMIT_EXCEEDED_USER"
 
-    # Cannot call plain release() on unknown_outcome (must use reconcile_release or settle)
     with pytest.raises(AppError) as exc_rel:
         await circuit_breaker.release(db_session, ledger_id)
     assert exc_rel.value.status_code == 409
     assert exc_rel.value.code == "CONFLICT"
 
-    # Late response arrives with higher actual cost -> settle from unknown_outcome records overage
     settled = await circuit_breaker.settle(
         db_session,
         ledger_id,
@@ -709,7 +1043,6 @@ async def test_mark_unknown_outcome_late_settle_overage_and_double_finalization_
     assert settled.overage_rub == Decimal("5.5000")
     assert settled.settled_at is not None
 
-    # Repeat settle / release / reconcile_release must all fail with 409 CONFLICT
     for fn in (
         circuit_breaker.settle(db_session, ledger_id, actual_cost_rub=Decimal("1.0000")),
         circuit_breaker.release(db_session, ledger_id),
@@ -734,41 +1067,44 @@ async def test_auto_emergency_stop_on_live_global_cap_but_not_mock(
     ws.monthly_limit_rub = Decimal("3000.0000")
     await db_session.commit()
 
-    # 1) Reaching 2500.0000 in MOCK mode must NOT trigger emergency_stop
-    mock_ledger = await circuit_breaker.reserve(
-        db_session,
-        workspace_id=ws.id,
-        user_id=user.id,
-        model_id=text_model.id,
-        operation_type="chat",
-        provider_mode="mock",
-        estimated_cost_rub=Decimal("2500.0000"),
-    )
+    mock_ledger = (
+        await circuit_breaker.reserve(
+            db_session,
+            workspace_id=ws.id,
+            user_id=user.id,
+            model_id=text_model.id,
+            operation_type="chat",
+            provider_mode="mock",
+            estimated_cost_rub=Decimal("2500.0000"),
+        )
+    ).ledger
     await circuit_breaker.settle(
         db_session, mock_ledger.id, actual_cost_rub=Decimal("2500.0000")
     )
-    limits = await db_session.get(SystemLimits, 1)
+    limits = await db_session.get(SystemLimits, 1, populate_existing=True)
     assert limits is not None
     assert limits.emergency_stop is False
 
-    # 2) Reaching global_budget_cap_rub in LIVE mode triggers emergency_stop = True
-    live_ledger = await circuit_breaker.reserve(
-        db_session,
-        workspace_id=ws.id,
-        user_id=user.id,
-        model_id=text_model.id,
-        operation_type="chat",
-        provider_mode="live",
-        estimated_cost_rub=Decimal("2495.0000"),
-    )
+    live_ledger = (
+        await circuit_breaker.reserve(
+            db_session,
+            workspace_id=ws.id,
+            user_id=user.id,
+            model_id=text_model.id,
+            operation_type="chat",
+            provider_mode="live",
+            estimated_cost_rub=Decimal("2495.0000"),
+        )
+    ).ledger
     await circuit_breaker.settle(
         db_session, live_ledger.id, actual_cost_rub=Decimal("2500.0000")
     )
-    await db_session.refresh(limits)
+    limits = await db_session.get(SystemLimits, 1, populate_existing=True)
+    assert limits is not None
     assert limits.emergency_stop is True
 
 
-async def test_usage_dashboard_holds_unknown_outcome_in_quotas(
+async def test_usage_dashboard_holds_unknown_outcome_and_get_is_readonly(
     client: AsyncClient,
     db_session: AsyncSession,
     test_settings: Settings,
@@ -785,28 +1121,50 @@ async def test_usage_dashboard_holds_unknown_outcome_in_quotas(
         db_session, test_settings.seed_admin_login
     )
 
-    l_mock = await circuit_breaker.reserve(
-        db_session,
-        workspace_id=ws.id,
-        user_id=user.id,
-        model_id=text_model.id,
-        operation_type="chat",
-        provider_mode="mock",
-        estimated_cost_rub=Decimal("12.5000"),
-    )
+    l_mock = (
+        await circuit_breaker.reserve(
+            db_session,
+            workspace_id=ws.id,
+            user_id=user.id,
+            model_id=text_model.id,
+            operation_type="chat",
+            provider_mode="mock",
+            estimated_cost_rub=Decimal("7.5000"),
+        )
+    ).ledger
     await circuit_breaker.mark_unknown_outcome(db_session, l_mock.id, reason="sse_disconnect")
 
     # Live unknown_outcome must NOT bleed into mock dashboard
-    l_live = await circuit_breaker.reserve(
-        db_session,
-        workspace_id=ws.id,
-        user_id=user.id,
-        model_id=text_model.id,
-        operation_type="chat",
-        provider_mode="live",
-        estimated_cost_rub=Decimal("40.0000"),
-    )
+    l_live = (
+        await circuit_breaker.reserve(
+            db_session,
+            workspace_id=ws.id,
+            user_id=user.id,
+            model_id=text_model.id,
+            operation_type="chat",
+            provider_mode="live",
+            estimated_cost_rub=Decimal("40.0000"),
+        )
+    ).ledger
     await circuit_breaker.mark_unknown_outcome(db_session, l_live.id, reason="live_timeout")
+
+    # Expired reserved row created last must remain 'reserved' after GET /me & GET /usage
+    expired_mock = (
+        await circuit_breaker.reserve(
+            db_session,
+            workspace_id=ws.id,
+            user_id=user.id,
+            model_id=text_model.id,
+            operation_type="chat",
+            provider_mode="mock",
+            estimated_cost_rub=Decimal("5.0000"),
+            now=datetime.now(UTC) - timedelta(minutes=20),
+        )
+    ).ledger
+
+    me_resp = await client.get("/api/v1/auth/me")
+    assert me_resp.status_code == 200
+    assert me_resp.json()["limits_summary"]["user_daily_spent_rub"] == "12.5000"
 
     resp = await client.get(f"/api/v1/workspaces/{ws.id}/usage")
     assert resp.status_code == 200
@@ -815,3 +1173,7 @@ async def test_usage_dashboard_holds_unknown_outcome_in_quotas(
     assert quotas["user_daily_remaining_rub"] == "87.5000"
     assert quotas["workspace_monthly_spent_rub"] == "12.5000"
     assert quotas["global_spent_rub"] == "12.5000"
+
+    still_reserved = await db_session.get(UsageLedger, expired_mock.id, populate_existing=True)
+    assert still_reserved is not None
+    assert still_reserved.status == "reserved"

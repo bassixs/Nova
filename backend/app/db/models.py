@@ -330,6 +330,16 @@ class UsageLedger(Base):
             "status IN ('reserved', 'settled', 'released', 'unknown_outcome')",
             name="usage_status",
         ),
+        CheckConstraint("prompt_tokens >= 0", name="usage_prompt_tokens_non_negative"),
+        CheckConstraint("completion_tokens >= 0", name="usage_completion_tokens_non_negative"),
+        CheckConstraint("units >= 0", name="usage_units_non_negative"),
+        CheckConstraint("reserved_cost_rub >= 0", name="usage_reserved_cost_non_negative"),
+        CheckConstraint("actual_cost_rub >= 0", name="usage_actual_cost_non_negative"),
+        CheckConstraint("overage_rub >= 0", name="usage_overage_non_negative"),
+        CheckConstraint(
+            "max_output_tokens IS NULL OR max_output_tokens > 0",
+            name="usage_max_output_tokens_positive",
+        ),
         Index("ix_usage_ledger_mode_status_created", "provider_mode", "status", "created_at"),
         Index(
             "ix_usage_ledger_mode_workspace_created",
@@ -363,6 +373,7 @@ class UsageLedger(Base):
     operation_type: Mapped[str] = mapped_column(String(16), nullable=False)
     reference_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), nullable=True)
     idempotency_key: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    request_fingerprint: Mapped[str | None] = mapped_column(String(64), nullable=True)
     provider_mode: Mapped[str] = mapped_column(String(8), nullable=False)
     status: Mapped[str] = mapped_column(String(32), nullable=False)
     max_output_tokens: Mapped[int | None] = mapped_column(Integer, nullable=True)
