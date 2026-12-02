@@ -1,0 +1,189 @@
+name: CI
+
+on:
+  pull_request:
+    branches:
+      - main
+  push:
+    branches:
+      - main
+      - 'feat/**'
+      - 'ops/**'
+      - 'fix/**'
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  AI_PROVIDER_MODE: mock
+  AITUNNEL_API_KEY: ""
+  REGISTRATION_MODE: invite_only
+  COOKIE_SECURE: "false"
+
+jobs:
+  backend:
+    name: backend
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: novalab
+          POSTGRES_PASSWORD: novalab_ci_password
+          POSTGRES_DB: novalab
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U novalab -d novalab"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+    env:
+      DATABASE_URL: postgresql+asyncpg://novalab:novalab_ci_password@127.0.0.1:5432/novalab
+      TEST_DATABASE_URL: postgresql+asyncpg://novalab:novalab_ci_password@127.0.0.1:5432/novalab
+      AI_PROVIDER_MODE: mock
+      AITUNNEL_API_KEY: ""
+      REGISTRATION_MODE: invite_only
+      ALPHA_INVITE_CODE: NOVA-ALPHA-CI-CODE
+      SESSION_SECRET: ci-session-secret-0123456789abcdef
+      COOKIE_SECURE: "false"
+      SEED_ADMIN_LOGIN: admin
+      SEED_ADMIN_PASSWORD: CiAdminPassword123!
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: backend/pyproject.toml
+
+      - name: Install backend dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]"
+
+      - name: Run ruff lint check
+        run: ruff check app tests
+
+      - name: Verify Alembic migrations (upgrade -> downgrade -> upgrade)
+        run: |
+          alembic upgrade head
+          alembic downgrade base
+          alembic upgrade head
+
+      - name: Verify idempotent CLI seed (2x)
+        run: |
+          python -m app.cli.seed
+          SECOND_OUT=$(python -m app.cli.seed)
+          echo "Second seed output: ${SECOND_OUT}"
+          python -c "import json, sys; data = json.loads(sys.argv[1]); assert data == {'system_limits_created': False, 'models_created': 0, 'admin_created': False, 'personal_workspace_created': False}, data" "${SECOND_OUT}"
+
+      - name: Run pytest suite (strictly AI_PROVIDER_MODE=mock)
+        run: pytest -v
+
+  frontend:
+    name: frontend
+    runs-on: ubuntu-latest
+    env:
+      AI_PROVIDER_MODE: mock
+      AITUNNEL_API_KEY: ""
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Typecheck frontend
+        run: npm run typecheck
+
+      - name: Build frontend production bundle
+        run: npm run build
+
+  docker-smoke:
+    name: docker-smoke
+    runs-on: ubuntu-latest
+    env:
+      AI_PROVIDER_MODE: mock
+      AITUNNEL_API_KEY: ""
+      REGISTRATION_MODE: invite_only
+      COOKIE_SECURE: "false"
+      E2E_BASE_URL: http://127.0.0.1
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 22 for E2E harness
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: tests/e2e/package-lock.json
+
+      - name: Validate Docker Compose config
+        run: docker compose -f infra/docker-compose.yml config > /dev/null
+
+      - name: Validate Nginx config via nginx -t
+        run: |
+          docker run --rm \
+            -v "${PWD}/infra/nginx/default.conf:/etc/nginx/conf.d/default.conf:ro" \
+            nginx:1.27-alpine nginx -t
+
+      - name: Build and start full Docker Compose stack (postgres + backend + nginx)
+        run: |
+          cp .env.example .env
+          docker compose -f infra/docker-compose.yml up -d --build --wait
+          docker compose -f infra/docker-compose.yml ps
+
+      - name: Run Alembic migrations and idempotent seed inside backend container
+        run: |
+          docker compose -f infra/docker-compose.yml exec -T backend alembic upgrade head
+          docker compose -f infra/docker-compose.yml exec -T backend python -m app.cli.seed
+          docker compose -f infra/docker-compose.yml exec -T backend python -m app.cli.seed
+
+      - name: Verify live HTTP endpoints via Nginx (/api/v1/health & /internal-media -> 404)
+        run: |
+          HEALTH_BODY=$(curl -fsS http://127.0.0.1/api/v1/health)
+          echo "Health response: ${HEALTH_BODY}"
+          python3 -c "import json, sys; d = json.loads(sys.argv[1]); assert d['status'] == 'ok' and d['db'] == 'ok' and d['ai_provider_mode'] == 'mock' and d['registration_mode'] == 'invite_only', d" "${HEALTH_BODY}"
+          MEDIA_STATUS=$(curl -sS -o /dev/null -w "%{http_code}" http://127.0.0.1/internal-media/probe.png)
+          echo "Direct /internal-media/probe.png HTTP status: ${MEDIA_STATUS}"
+          test "${MEDIA_STATUS}" = "404"
+
+      - name: Run E2E mock-guard and Playwright smoke suite against live Nginx
+        working-directory: tests/e2e
+        run: |
+          npm ci
+          npx playwright install --with-deps chromium
+          npm run test:guard
+          npm run test:smoke
+
+      - name: Collect container diagnostics on failure
+        if: failure()
+        run: |
+          docker compose -f infra/docker-compose.yml ps -a || true
+          docker compose -f infra/docker-compose.yml logs --no-color --tail=200 || true
+
+      - name: Tear down Docker Compose stack
+        if: always()
+        run: docker compose -f infra/docker-compose.yml down -v || true
