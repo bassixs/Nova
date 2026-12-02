@@ -41,7 +41,19 @@
 - [ ] Выполнена самопроверка через `/browser` без ошибок в Console; заполнен отчёт исполнителя (блок 6) и передан на приёмку `40`.
 
 ## 6. Отчёт исполнителя (заполняется перед передачей в 40)
-- **Ветка и коммиты:**
+- **Ветка и коммиты:** `feat/fe-TASK-001` — `f355d61` (`docs(design): add Dark Theme design-system.md for NOVA LAB Alpha 0.1`), `acd1515` (`feat(frontend): scaffold React 19 app shell and free chat on mock adapter (TASK-001)`).
 - **Изменённые файлы:**
+  - `docs/design/design-system.md` — дизайн-система Dark Theme (токены, контрастность, анти-шаблонность, 4 состояния, элементы доверия).
+  - `frontend/` — конфиги (`package.json`, `package-lock.json`, `vite.config.ts`, `tsconfig*.json`, `index.html`, `public/favicon.svg`), токены Tailwind v4 (`src/styles/index.css`), слой API и мок-адаптер по `api-contracts.md` (`src/api/**`, `src/lib/**`, `src/state/**`), UI-примитивы и состояния (`src/components/**`), оболочка приложения и свободный чат со стримингом и панелью сценариев стенда (`src/app/**`, `src/features/chat/**`, `src/features/stub/StubPage.tsx`).
 - **Результаты тестов / проверки в `/browser`:**
+  - `npm run typecheck` (`tsc -b --noEmit`) — `PASS` (0 ошибок).
+  - `npm run build` (`tsc -b && vite build`) — `PASS` (собран статический бандл в `frontend/dist/`, 0 ошибок).
+  - Самопроверка в `/browser` на `http://localhost:5173/` (1440×900, Dark Theme):
+    - Вёрстка и навигация: `PASS` — тёмная палитра без кислотных градиентов и ИИ-шаблонности, боковая панель (Свободный чат, 6 сценариев, Изображения и галерея, Академия v0.1, Участники и инвайты, Расходы), заглушка `/academy` и возврат в чат.
+    - Элементы доверия и контроля: `PASS` — переключатель пространства (`Personal` / `Минцифры Калуга — Пилот`), индикатор лимита с поповером 3 уровней Circuit Breaker (`user` / `workspace` / `global`), селектор 4 текстовых моделей (`GPT-4o mini`, `Claude 3.5 Haiku`, `Gemini 2.0 Flash`, `DeepSeek V3`), баннер-запрет ПДн над композером.
+    - 4 обязательных состояния чата: `PASS` — `default` + SSE-стриминг с обновлением токенов и остатка квоты, `loading` (скелетоны в квоте, истории и ленте при `?mock=slow`), `empty` (новый диалог с 3 примерами + пустая история при `?mock=empty`), `error` (`LIMIT_EXCEEDED_WORKSPACE` с кнопкой смены пространства при `?mock=limit_workspace`, сетевая ошибка `NETWORK_ERROR` с «Повторить» при `?mock=error`).
+    - Console / Page / Network errors: `0` ошибок консоли и необработанных исключений.
 - **Открытые вопросы / ограничения:**
+  - Работает строго на клиентском мок-адаптере (`API_MODE = 'mock'`); реальные запросы к backend (`/api/v1`) и AITunnel не выполняются (подключение HTTP-клиента — после готовности `TASK-002`).
+  - В будущих разделах (6 сценариев, галерея, Академия v0.1, участники/расходы) стоят чистые заглушки маршрутов.
+  - Готово к визуальной приёмке PO и независимому аудиту роли `40`.
