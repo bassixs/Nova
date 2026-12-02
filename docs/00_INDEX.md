@@ -6,15 +6,15 @@
 - **Бюджет:** <= 5 000 ₽ (глобальный потолок AITunnel в `system_limits`: **2 500 ₽**) | **Ресурс основателя:** ~2 ч/день (~14 ч/неделю).
 
 ## Текущий статус
-- **Этап:** Спринт 1 — инфраструктура и E2E-каркас (`TASK-003`) влиты в `main`; задачи `TASK-001` (`20`) и `TASK-002` (`10`) в работе.
-- **Следующий шаг / ожидание:** завершение и приёмка `TASK-001` (`feat/fe-TASK-001`) и `TASK-002` (`feat/be-TASK-002`).
+- **Этап:** Спринт 1 — инфраструктура и E2E-каркас (`TASK-003`) и ядро backend/БД/Circuit Breaker (`TASK-002`) влиты в `main`; задача `TASK-001` (`20`) в работе.
+- **Следующий шаг / ожидание:** завершение и приёмка `TASK-001` (`feat/fe-TASK-001`), затем постановка следующих задач Спринта 1.
 
 ## Активные задачи Спринта 1 (без пересечения путей)
 
 | Задача | Исполнитель / Модель | Ветка | Разрешённые пути | Статус |
 | :--- | :--- | :--- | :--- | :---: |
 | [TASK-001](./management/tasks/TASK-001.md) | `20` (Claude Opus 5.5 Thinking) | `feat/fe-TASK-001` | `docs/design/`, `frontend/` | `IN_PROGRESS` |
-| [TASK-002](./management/tasks/TASK-002.md) | `10` (Claude Sonnet 5.5 Thinking) | `feat/be-TASK-002` | `backend/` | `IN_PROGRESS` |
+| [TASK-002](./management/tasks/TASK-002.md) | `10` (Claude Sonnet 5.5 Thinking) | `feat/be-TASK-002` | `backend/` | `DONE` |
 | [TASK-003](./management/tasks/TASK-003.md) | `40` (Gemini 4 Carbon High) | `ops/TASK-003` | `infra/`, `tests/e2e/`, `docs/ops/`, `docs/qa/`, `.env.example` | `DONE` |
 
 ## Карта ключевых документов

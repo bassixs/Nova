@@ -1,6 +1,6 @@
 # TASK-002: Каркас Backend, БД/миграции, Auth (invite-only) и ядро Circuit Breaker
 
-- **Статус:** `TODO`
+- **Статус:** `DONE`
 - **Исполнитель:** `10` (Backend, рекомендуемая модель: `Claude Sonnet 5.5 Thinking`)
 - **Ветка:** `feat/be-TASK-002`
 - **Бюджет времени (оценка PO/00):** <= 6 ч
@@ -37,14 +37,39 @@
 - Контракты API: [api-contracts.md](../../architecture/api-contracts.md)
 
 ## 5. Критерии приёмки (Definition of Done)
-- [ ] `alembic upgrade head` накатывается с нуля на чистую PostgreSQL 16; seed-скрипт идемпотентен.
-- [ ] `POST /api/v1/auth/register` отклоняет запросы без `invite_token`/`alpha_invite_code` с кодом `REGISTRATION_INVITE_REQUIRED`.
-- [ ] Каждый `/workspaces/{workspace_id}/...` эндпоинт проверяет членство и роль на backend; перекрёстный доступ возвращает `403 FORBIDDEN_WORKSPACE`.
-- [ ] `Circuit Breaker` использует `global_budget_cap_rub = 2500.00`, блокирует превышение на уровнях `user`, `workspace`, `global` до вызова провайдера и разделяет `mock` и `live`.
-- [ ] `pytest` проходит полностью в режиме `AI_PROVIDER_MODE=mock` (0 реальных вызовов AITunnel); заполнен отчёт исполнителя (блок 6).
+- [x] `alembic upgrade head` накатывается с нуля на чистую PostgreSQL 16; seed-скрипт идемпотентен.
+- [x] `POST /api/v1/auth/register` отклоняет запросы без `invite_token`/`alpha_invite_code` с кодом `REGISTRATION_INVITE_REQUIRED`.
+- [x] Каждый `/workspaces/{workspace_id}/...` эндпоинт проверяет членство и роль на backend; перекрёстный доступ возвращает `403 FORBIDDEN_WORKSPACE`.
+- [x] `Circuit Breaker` использует `global_budget_cap_rub = 2500.00`, блокирует превышение на уровнях `user`, `workspace`, `global` до вызова провайдера и разделяет `mock` и `live`.
+- [x] `pytest` проходит полностью в режиме `AI_PROVIDER_MODE=mock` (0 реальных вызовов AITunnel); заполнен отчёт исполнителя (блок 6).
 
 ## 6. Отчёт исполнителя (заполняется перед передачей в 40)
-- **Ветка и коммиты:**
+- **Ветка и коммиты:** ветка `feat/be-TASK-002` (от `main` `5deaa5e`); коммит реализации `a9e2c0c` (`feat(be): implement FastAPI core, schema, seed, auth, workspaces, and circuit breaker (TASK-002)`) + коммит отчёта в `TASK-002.md`.
 - **Изменённые файлы:**
+  - `backend/pyproject.toml`, `backend/.gitignore`
+  - `backend/alembic.ini`, `backend/alembic/env.py`, `backend/alembic/script.py.mako`, `backend/alembic/versions/20261202_0001_initial_schema.py`
+  - `backend/app/main.py`, `backend/app/core/{config,errors,logging,security}.py`
+  - `backend/app/db/{base,models,session}.py`
+  - `backend/app/schemas/{auth,common,workspace}.py`
+  - `backend/app/services/{auth,circuit_breaker,seed,workspace}.py`, `backend/app/cli/seed.py`
+  - `backend/app/api/deps.py`, `backend/app/api/v1/{router,health,auth,workspaces,models}.py`
+  - `backend/tests/{conftest,test_auth,test_circuit_breaker,test_health_and_seed,test_workspaces}.py`
+  - `docs/management/tasks/TASK-002.md` (только секция 6)
 - **Результаты тестов / проверки в `/browser`:**
+  - `ruff check app tests`: `All checks passed!` (0 ошибок).
+  - `alembic upgrade head -> downgrade base -> upgrade head` на PostgreSQL 16.2 (`pgserver`): `Command exited with code 0`, ревизия `20261202_0001` накатывается и откатывается чисто.
+  - `python -m app.cli.seed` (двойной запуск): 1-й запуск создал `system_limits` (`global_budget_cap_rub = 2500.0000`, `video_feature_enabled = false`), 7 моделей, супер-администратора и `Personal` workspace; 2-й запуск вернул `system_limits_created=false, models_created=0, admin_created=false, personal_workspace_created=false` (идемпотентно).
+  - `pytest -v` (строго `AI_PROVIDER_MODE=mock`, реальная PostgreSQL 16.2): **`16 passed in 31.80s`** (0 failed, 0 skipped):
+    - `tests/test_auth.py` (5/5): `invite_only` (`403 REGISTRATION_INVITE_REQUIRED`), невалидный/истёкший инвайт (`403 INVITE_INVALID`/`INVITE_EXPIRED`), регистрация с `alpha_invite_code` и `invite_token`, `HttpOnly; SameSite=Lax` cookie, `409 CONFLICT`, `400 VALIDATION_ERROR`, `login`/`logout`/`me` и отзыв сессии (`401 UNAUTHORIZED`).
+    - `tests/test_circuit_breaker.py` (5/5): `Reserve -> Settle`, `Reserve -> Release`, ленивый sweep протухших броней (>10 мин), лимиты `user` (`override` / `daily_limit_rub` / default), `workspace`, `global` (`2500.0000`), `503 EMERGENCY_STOP_ACTIVE`, `403 FEATURE_DISABLED` (Stretch video), строгая изоляция `mock` vs `live`, тест конкурентной гонки (10 параллельных корутин на лимит 10.00 ₽ по 3.00 ₽ → ровно 3 успеха / 7 `429`), точность `GET /api/v1/workspaces/{id}/usage`.
+    - `tests/test_health_and_seed.py` (4/4): `/api/v1/health`, наличие всех 11 таблиц, идемпотентность seed, `/api/v1/models` (6 активных моделей без Stretch video).
+    - `tests/test_workspaces.py` (2/2): `403 FORBIDDEN_WORKSPACE` по всем `/workspaces/{id}/...` для не-участника, `403 FORBIDDEN_ROLE` для `member`, защита последнего `admin` (`409`), инвайты (`max_uses`, отзыв, сокрытие токена в `GET`), `PATCH /limits` (<= `2500.0000`).
+  - Проверка `/browser`: не применимо (чисто backend-задача без UI).
 - **Открытые вопросы / ограничения:**
+  - Локально тесты и миграции прогнаны на эфемерном PostgreSQL 16.2 через `pgserver` (так как в среде выполнения отсутствовали системный `docker` и локальный `postgres`).
+  - Интеграция `live`-клиента AITunnel, SSE-стриминг чатов, 6 сценариев, генерация/выдача изображений и Академия вынесены за рамки `TASK-002` согласно разделу 2.
+
+## 7. Ревью 00 (Приёмка)
+- **Вердикт:** `APPROVED` (независимый аудит [AUDIT-002.md](../../qa/test-reports/AUDIT-002.md) со статусом `PASS`, границы владения соблюдены, полное соответствие `db-schema.md`, `api-contracts.md` и `ADR-001`).
+- **Дата / способ слияния:** 2026-12-02, `squash merge` ветки `feat/be-TASK-002` в `main`.
+- **Примечание (Low, не блокирует):** в следующей backend-задаче добавить `known-third-party = ["alembic"]` в `[tool.ruff.lint.isort]` в `backend/pyproject.toml` и выровнять перенос длинной строки в `backend/alembic/versions/20261202_0001_initial_schema.py`.

@@ -1,0 +1,1 @@
+"""NOVA LAB Backend package."""
