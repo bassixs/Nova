@@ -317,7 +317,7 @@ class Image(Base):
 
 
 class UsageLedger(Base):
-    """Two-phase Circuit Breaker ledger (Reserve -> Settle / Release)."""
+    """Two-phase Circuit Breaker ledger (Reserve -> Settle / Release / Unknown Outcome)."""
 
     __tablename__ = "usage_ledger"
     __table_args__ = (
@@ -326,7 +326,10 @@ class UsageLedger(Base):
             name="usage_operation_type",
         ),
         CheckConstraint("provider_mode IN ('live', 'mock')", name="usage_provider_mode"),
-        CheckConstraint("status IN ('reserved', 'settled', 'released')", name="usage_status"),
+        CheckConstraint(
+            "status IN ('reserved', 'settled', 'released', 'unknown_outcome')",
+            name="usage_status",
+        ),
         Index("ix_usage_ledger_mode_status_created", "provider_mode", "status", "created_at"),
         Index(
             "ix_usage_ledger_mode_workspace_created",
@@ -335,6 +338,14 @@ class UsageLedger(Base):
             "created_at",
         ),
         Index("ix_usage_ledger_mode_user_created", "provider_mode", "user_id", "created_at"),
+        Index(
+            "uq_usage_ledger_idempotency",
+            "workspace_id",
+            "user_id",
+            "idempotency_key",
+            unique=True,
+            postgresql_where=text("idempotency_key IS NOT NULL"),
+        ),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(
@@ -351,8 +362,10 @@ class UsageLedger(Base):
     )
     operation_type: Mapped[str] = mapped_column(String(16), nullable=False)
     reference_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), nullable=True)
+    idempotency_key: Mapped[str | None] = mapped_column(String(128), nullable=True)
     provider_mode: Mapped[str] = mapped_column(String(8), nullable=False)
-    status: Mapped[str] = mapped_column(String(16), nullable=False)
+    status: Mapped[str] = mapped_column(String(32), nullable=False)
+    max_output_tokens: Mapped[int | None] = mapped_column(Integer, nullable=True)
     prompt_tokens: Mapped[int] = mapped_column(
         Integer, nullable=False, default=0, server_default=text("0")
     )
@@ -368,6 +381,11 @@ class UsageLedger(Base):
     actual_cost_rub: Mapped[Decimal] = mapped_column(
         Numeric(12, 4), nullable=False, default=Decimal("0"), server_default=text("0")
     )
+    overage_rub: Mapped[Decimal] = mapped_column(
+        Numeric(12, 4), nullable=False, default=Decimal("0"), server_default=text("0")
+    )
+    reconciliation_note: Mapped[str | None] = mapped_column(Text, nullable=True)
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )

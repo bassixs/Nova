@@ -261,7 +261,10 @@ def upgrade() -> None:
             nullable=False,
             server_default=sa.text("100"),
         ),
-        sa.CheckConstraint("modality IN ('text', 'image', 'video')", name="ck_models_model_modality"),
+        sa.CheckConstraint(
+            "modality IN ('text', 'image', 'video')",
+            name="ck_models_model_modality",
+        ),
         sa.PrimaryKeyConstraint("id", name="pk_models"),
         sa.UniqueConstraint("code", name="uq_models_code"),
     )

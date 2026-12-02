@@ -2,10 +2,10 @@
 
 import uuid
 from datetime import UTC, datetime, timedelta
-from decimal import Decimal
+from decimal import ROUND_CEILING, Decimal
 from typing import Literal
 
-from sqlalchemy import case, func, select, text, update
+from sqlalchemy import case, func, or_, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.errors import AppError
@@ -18,7 +18,7 @@ from app.db.models import (
     WorkspaceMember,
 )
 from app.schemas.auth import LimitsSummary
-from app.schemas.common import format_rub, quantize_rub
+from app.schemas.common import RUB_QUANT, format_rub, quantize_rub
 from app.schemas.workspace import (
     UsageByMemberItem,
     UsageByModelItem,
@@ -46,12 +46,52 @@ def _effective_cost_expr():
         func.sum(
             case(
                 (UsageLedger.status == "settled", UsageLedger.actual_cost_rub),
-                (UsageLedger.status == "reserved", UsageLedger.reserved_cost_rub),
+                (
+                    UsageLedger.status.in_(("reserved", "unknown_outcome")),
+                    UsageLedger.reserved_cost_rub,
+                ),
                 else_=Decimal("0"),
             )
         ),
         Decimal("0"),
     )
+
+
+def estimate_max_cost_rub(
+    model: ModelRecord,
+    *,
+    estimated_prompt_tokens: int = 0,
+    max_output_tokens: int | None = None,
+    units: int = 1,
+) -> Decimal:
+    """Compute conservative upper-bound reservation cost rounded up to 0.0001 RUB."""
+    if model.modality == "text":
+        if estimated_prompt_tokens < 0:
+            raise AppError(
+                status_code=400,
+                code="VALIDATION_ERROR",
+                message="Количество входных токенов не может быть отрицательным.",
+            )
+        if max_output_tokens is None or max_output_tokens <= 0:
+            raise AppError(
+                status_code=400,
+                code="VALIDATION_ERROR",
+                message="Для текстовой модели требуется положительный max_output_tokens.",
+            )
+        raw_cost = (
+            Decimal(estimated_prompt_tokens) * model.input_price_per_1m_rub
+            + Decimal(max_output_tokens) * model.output_price_per_1m_rub
+        ) / Decimal("1000000")
+        return raw_cost.quantize(RUB_QUANT, rounding=ROUND_CEILING)
+
+    if units < 1:
+        raise AppError(
+            status_code=400,
+            code="VALIDATION_ERROR",
+            message="Количество единиц генерации должно быть >= 1.",
+        )
+    raw_cost = Decimal(units) * model.unit_price_rub
+    return raw_cost.quantize(RUB_QUANT, rounding=ROUND_CEILING)
 
 
 def calculate_actual_cost_rub(
@@ -79,7 +119,7 @@ async def sweep_stale_reservations(
     now: datetime,
     stale_minutes: int = 10,
 ) -> int:
-    """Release expired reserved entries older than stale_minutes."""
+    """Move expired reserved entries to unknown_outcome while keeping reserved_cost_rub held."""
     cutoff = now - timedelta(minutes=stale_minutes)
     stmt = (
         update(UsageLedger)
@@ -87,12 +127,16 @@ async def sweep_stale_reservations(
             UsageLedger.provider_mode == provider_mode,
             UsageLedger.status == "reserved",
             UsageLedger.settled_at.is_(None),
-            UsageLedger.created_at < cutoff,
+            or_(
+                UsageLedger.expires_at < now,
+                (UsageLedger.expires_at.is_(None) & (UsageLedger.created_at < cutoff)),
+            ),
         )
         .values(
-            status="released",
-            actual_cost_rub=ZERO_RUB,
-            settled_at=now,
+            status="unknown_outcome",
+            reconciliation_note=func.coalesce(
+                UsageLedger.reconciliation_note, "reservation_ttl_expired"
+            ),
         )
     )
     result = await session.execute(stmt)
@@ -197,22 +241,42 @@ async def reserve(
     user_id: uuid.UUID,
     model_id: uuid.UUID,
     operation_type: Literal["chat", "scenario", "image", "video"],
-    estimated_cost_rub: Decimal,
     provider_mode: Literal["live", "mock"],
+    estimated_cost_rub: Decimal | None = None,
+    estimated_prompt_tokens: int = 0,
+    max_output_tokens: int | None = None,
+    units: int = 1,
+    idempotency_key: str | None = None,
     reference_id: uuid.UUID | None = None,
     stale_minutes: int = 10,
     now: datetime | None = None,
     auto_commit: bool = True,
 ) -> UsageLedger:
-    """Phase 1 (Reserve): lock global->workspace->user, validate quotas, insert reserved row."""
-    if estimated_cost_rub < Decimal("0"):
+    """Phase 1 (Reserve): lock global->workspace->user, validate idempotency & quotas."""
+    normalized_key: str | None = None
+    if idempotency_key is not None:
+        normalized_key = idempotency_key.strip()
+        if not normalized_key or len(normalized_key) > 128:
+            raise AppError(
+                status_code=400,
+                code="VALIDATION_ERROR",
+                message="Idempotency-Key должен содержать от 1 до 128 символов.",
+            )
+
+    if max_output_tokens is not None and max_output_tokens <= 0:
+        raise AppError(
+            status_code=400,
+            code="VALIDATION_ERROR",
+            message="max_output_tokens должен быть положительным целым числом.",
+        )
+
+    if estimated_cost_rub is not None and estimated_cost_rub < Decimal("0"):
         raise AppError(
             status_code=400,
             code="VALIDATION_ERROR",
             message="Оценочная стоимость не может быть отрицательной.",
         )
 
-    est = quantize_rub(estimated_cost_rub)
     current_time = now or datetime.now(UTC)
 
     try:
@@ -271,6 +335,48 @@ async def reserve(
                 code="FEATURE_DISABLED",
                 message="Видеогенерация (Stretch Goal) заблокирована.",
             )
+
+        est = (
+            quantize_rub(estimated_cost_rub)
+            if estimated_cost_rub is not None
+            else estimate_max_cost_rub(
+                model,
+                estimated_prompt_tokens=estimated_prompt_tokens,
+                max_output_tokens=max_output_tokens,
+                units=units,
+            )
+        )
+
+        if normalized_key is not None:
+            existing = (
+                await session.execute(
+                    select(UsageLedger)
+                    .where(
+                        UsageLedger.workspace_id == workspace_id,
+                        UsageLedger.user_id == user_id,
+                        UsageLedger.idempotency_key == normalized_key,
+                    )
+                    .with_for_update()
+                )
+            ).scalar_one_or_none()
+            if existing is not None:
+                same_params = (
+                    existing.model_id == model_id
+                    and existing.operation_type == operation_type
+                    and existing.max_output_tokens == max_output_tokens
+                    and existing.reserved_cost_rub == est
+                    and existing.provider_mode == provider_mode
+                )
+                if not same_params:
+                    raise AppError(
+                        status_code=409,
+                        code="IDEMPOTENCY_CONFLICT",
+                        message="Ключ идемпотентности уже использован с другими параметрами.",
+                        details={"idempotency_key": normalized_key},
+                    )
+                if auto_commit:
+                    await session.commit()
+                return existing
 
         await sweep_stale_reservations(
             session,
@@ -348,16 +454,62 @@ async def reserve(
             model_id=model_id,
             operation_type=operation_type,
             reference_id=reference_id,
+            idempotency_key=normalized_key,
             provider_mode=provider_mode,
             status="reserved",
+            max_output_tokens=max_output_tokens,
             prompt_tokens=0,
             completion_tokens=0,
             units=0,
             reserved_cost_rub=est,
             actual_cost_rub=ZERO_RUB,
+            overage_rub=ZERO_RUB,
+            expires_at=current_time + timedelta(minutes=stale_minutes),
             created_at=current_time,
         )
         session.add(ledger)
+        await session.flush()
+        if auto_commit:
+            await session.commit()
+        return ledger
+    except Exception:
+        if auto_commit:
+            await session.rollback()
+        raise
+
+
+async def mark_unknown_outcome(
+    session: AsyncSession,
+    ledger_id: uuid.UUID,
+    *,
+    reason: str = "provider_timeout_or_network_error",
+    auto_commit: bool = True,
+) -> UsageLedger:
+    """Move reserved entry to unknown_outcome on timeout/network failure, keeping hold."""
+    try:
+        ledger = (
+            await session.execute(
+                select(UsageLedger).where(UsageLedger.id == ledger_id).with_for_update()
+            )
+        ).scalar_one_or_none()
+        if ledger is None:
+            raise AppError(status_code=404, code="NOT_FOUND", message="Запись биллинга не найдена.")
+        if ledger.status == "unknown_outcome":
+            if not ledger.reconciliation_note and reason:
+                ledger.reconciliation_note = reason
+            await session.flush()
+            if auto_commit:
+                await session.commit()
+            return ledger
+        if ledger.status != "reserved":
+            raise AppError(
+                status_code=409,
+                code="CONFLICT",
+                message=f"Нельзя перевести в unknown_outcome запись со статусом '{ledger.status}'.",
+            )
+
+        ledger.status = "unknown_outcome"
+        ledger.reconciliation_note = reason
         await session.flush()
         if auto_commit:
             await session.commit()
@@ -377,10 +529,11 @@ async def settle(
     units: int = 0,
     actual_cost_rub: Decimal | None = None,
     reference_id: uuid.UUID | None = None,
+    reconciliation_note: str | None = None,
     now: datetime | None = None,
     auto_commit: bool = True,
 ) -> UsageLedger:
-    """Phase 2a (Settle): finalize reserved usage entry with actual tokens/units and cost."""
+    """Phase 2a (Settle): finalize reserved or unknown_outcome entry and compute overage."""
     current_time = now or datetime.now(UTC)
     try:
         ledger = (
@@ -390,7 +543,7 @@ async def settle(
         ).scalar_one_or_none()
         if ledger is None:
             raise AppError(status_code=404, code="NOT_FOUND", message="Запись биллинга не найдена.")
-        if ledger.status != "reserved":
+        if ledger.status not in ("reserved", "unknown_outcome"):
             raise AppError(
                 status_code=409,
                 code="CONFLICT",
@@ -416,14 +569,40 @@ async def settle(
                 )
             final_cost = quantize_rub(actual_cost_rub)
 
+        overage = max(ZERO_RUB, quantize_rub(final_cost - ledger.reserved_cost_rub))
+
         ledger.status = "settled"
         ledger.prompt_tokens = prompt_tokens
         ledger.completion_tokens = completion_tokens
         ledger.units = units
         ledger.actual_cost_rub = final_cost
+        ledger.overage_rub = overage
         ledger.settled_at = current_time
         if reference_id is not None:
             ledger.reference_id = reference_id
+        if reconciliation_note is not None:
+            ledger.reconciliation_note = reconciliation_note
+
+        await session.flush()
+
+        if ledger.provider_mode == "live":
+            await session.execute(
+                text("SELECT pg_advisory_xact_lock(:ns, :key)"),
+                {"ns": LOCK_NS_GLOBAL, "key": 1},
+            )
+            limits = (
+                await session.execute(
+                    select(SystemLimits).where(SystemLimits.id == 1).with_for_update()
+                )
+            ).scalar_one_or_none()
+            if limits is not None:
+                _, _, live_global_spent = await _compute_spent_rub(
+                    session,
+                    provider_mode="live",
+                    now=current_time,
+                )
+                if live_global_spent >= quantize_rub(limits.global_budget_cap_rub):
+                    limits.emergency_stop = True
 
         await session.flush()
         if auto_commit:
@@ -439,10 +618,11 @@ async def release(
     session: AsyncSession,
     ledger_id: uuid.UUID,
     *,
+    reason: str | None = None,
     now: datetime | None = None,
     auto_commit: bool = True,
 ) -> UsageLedger:
-    """Phase 2b (Release): release reserved budget on pre-generation failure."""
+    """Phase 2b (Release): release reserved budget on confirmed pre-generation refusal."""
     current_time = now or datetime.now(UTC)
     try:
         ledger = (
@@ -461,6 +641,58 @@ async def release(
 
         ledger.status = "released"
         ledger.actual_cost_rub = ZERO_RUB
+        ledger.overage_rub = ZERO_RUB
+        ledger.settled_at = current_time
+        if reason is not None:
+            ledger.reconciliation_note = reason
+
+        await session.flush()
+        if auto_commit:
+            await session.commit()
+        return ledger
+    except Exception:
+        if auto_commit:
+            await session.rollback()
+        raise
+
+
+async def reconcile_release(
+    session: AsyncSession,
+    ledger_id: uuid.UUID,
+    *,
+    reconciliation_note: str,
+    now: datetime | None = None,
+    auto_commit: bool = True,
+) -> UsageLedger:
+    """Explicitly release an unknown_outcome entry after verified provider reconciliation."""
+    note = reconciliation_note.strip()
+    if not note:
+        raise AppError(
+            status_code=400,
+            code="VALIDATION_ERROR",
+            message="Для сверки требуется непустой комментарий reconciliation_note.",
+        )
+
+    current_time = now or datetime.now(UTC)
+    try:
+        ledger = (
+            await session.execute(
+                select(UsageLedger).where(UsageLedger.id == ledger_id).with_for_update()
+            )
+        ).scalar_one_or_none()
+        if ledger is None:
+            raise AppError(status_code=404, code="NOT_FOUND", message="Запись биллинга не найдена.")
+        if ledger.status != "unknown_outcome":
+            raise AppError(
+                status_code=409,
+                code="CONFLICT",
+                message=f"Сверка отмены возможна только из unknown_outcome, не '{ledger.status}'.",
+            )
+
+        ledger.status = "released"
+        ledger.actual_cost_rub = ZERO_RUB
+        ledger.overage_rub = ZERO_RUB
+        ledger.reconciliation_note = note
         ledger.settled_at = current_time
 
         await session.flush()
