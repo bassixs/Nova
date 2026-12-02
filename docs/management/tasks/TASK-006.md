@@ -51,8 +51,21 @@
 - [ ] Заполнен отчёт исполнителя (секция 6), **пройден зелёный прогон CI и независимое архитектурное ревью роли `00`** перед `squash merge` в `main`.
 
 ## 6. Отчёт исполнителя (заполняется перед передачей на ревью `00`)
-- **Ветка и коммиты:**
+- **Ветка и коммиты:** ветка `ops/TASK-006` (в изолированном `git worktree` от `main` `c4346a4`); коммит реализации `d21083b` (`ops(TASK-006): add GitHub Actions CI (backend, frontend, docker-smoke) and branch-protection guide`) + коммит отчёта в `TASK-006.md`.
 - **Изменённые файлы:**
+  - `.github/workflows/ci.yml` — workflow `CI` (`pull_request` в `main`, `push` в `main`, `feat/**`, `ops/**`, `fix/**`, строго `AI_PROVIDER_MODE=mock` и пустой `AITUNNEL_API_KEY` во всех job):
+    - `backend`: PostgreSQL 16 + Python 3.12 + `ruff check app tests` + `alembic upgrade/downgrade/upgrade` + идемпотентный `python -m app.cli.seed` (2× с проверкой JSON-ответа) + `pytest -v`;
+    - `frontend`: Node 22 + `npm ci` + `npm run typecheck` + `npm run build`;
+    - `docker-smoke`: `docker compose config` + `nginx -t` + реальный `docker compose up -d --build --wait` + `alembic upgrade head` + `seed` (2×) + проверка живых `GET /api/v1/health` (`200`, `mock`, `invite_only`) и `GET /internal-media/probe.png` (`404`) + E2E `npm run test:guard` и `npm run test:smoke` (`Playwright` против живого `nginx`) + диагностика при сбое и `docker compose down -v`.
+  - `docs/ops/branch-protection.md` — пошаговая инструкция защиты ветки `main` для `https://github.com/bassixs/Nova` с учётом тарифа GitHub Free (текущий статус `PUBLIC`, предупреждение об ограничении Free при переводе в `Private`) и точных имён проверок (`backend`, `frontend`, `docker-smoke`).
+  - `docs/management/tasks/TASK-006.md` (только секция 6).
 - **Результаты реального запуска Docker-стека и прогона CI (ссылка/вывод):**
-- **Зарегистрированные баги (если выявлены в `backend`/`frontend`):**
+  - Прогон GitHub Actions CI `#46940551242` (`https://github.com/bassixs/Nova/actions/runs/46940551242`, коммит `d21083b`): **`success`** (все 3 job зелёные):
+    - `backend`: `success` (40s) — `https://github.com/bassixs/Nova/actions/runs/46940551242/job/143673613458`
+    - `frontend`: `success` (1m7s) — `https://github.com/bassixs/Nova/actions/runs/46940551242/job/143673613434`
+    - `docker-smoke`: `success` (1m50s) — `https://github.com/bassixs/Nova/actions/runs/46940551242/job/143673613787` (реальная сборка и подъём `postgres` + `backend` + `nginx`, миграции/seed, `/api/v1/health`, `/internal-media/probe.png -> 404` и Playwright E2E `test:guard` + `test:smoke`).
+- **Зарегистрированные баги (если выявлены в `backend`/`frontend`):** не выявлено (0 ошибок сборки, миграций, API-контрактов и E2E-проверок; `docs/qa/bugs.md` не изменялся).
 - **Открытые вопросы / ограничения:**
+  - Самоприёмка (`AUDIT-006.md`) не выполнялась согласно `AGENTS.md` §4 и `03-git-and-ownership.md` — задача передаётся на независимое архитектурное ревью и `squash merge` роли `00`.
+  - Файлы в `backend/` и `frontend/` не затрагивались.
+  - Включение Ruleset защиты ветки `main` по `docs/ops/branch-protection.md` выполняется владельцем репозитория (PO / `bassixs`) после слияния `TASK-006` в `main`.
