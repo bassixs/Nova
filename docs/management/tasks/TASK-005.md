@@ -72,3 +72,16 @@
 - **Открытые вопросы / ограничения:**
   - Локально тесты и цикл миграции `0002` проверены на эфемерном PostgreSQL 16.2 через `pgserver`.
   - Реальный `live`-клиент AITunnel не подключался (согласно разделу 2 `Out of Scope` до приёмки `TASK-005`).
+
+### Повторная итерация (исправления по `AUDIT-005`, коммит `b2024d1` → передача в `AUDIT-005-R2`)
+- **Ветка и коммиты (R2):** ветка `feat/be-TASK-005`; коммит исправлений `3dbe46c` (`fix(be/TASK-005): resolve AUDIT-005 blockers BUG-001..004 and hardening remarks`) + коммит обновления отчёта в `TASK-005.md`.
+- **Исправленные дефекты и замечания:**
+  - **`BUG-001` (`Critical`) + коллизия округления:** `reserve()` возвращает `ReserveResult(ledger, is_replayed, can_execute)` и хранит SHA-256 `request_fingerprint` по полному нормализованному набору параметров (`provider_mode`, `model_id`, `operation_type`, `estimated_prompt_tokens`, `max_output_tokens`, `units`, `estimated_cost_rub`, `request_payload_hash`). При `idempotency_key` в `reserved` или `unknown_outcome` возвращается `409 IDEMPOTENCY_CONFLICT` (`operation_in_progress` / `operation_outcome_unknown`), при расхождении параметров (включая одинаковую округлённую цену `10` vs `12` токенов) — `409 IDEMPOTENCY_CONFLICT` (`parameters_mismatch`), для завершённых (`settled`/`released`) — `ReserveResult(is_replayed=True, can_execute=False)`.
+  - **`BUG-002` (`Critical`):** строгая валидация `prompt_tokens`, `completion_tokens`, `units`, `max_output_tokens`, `estimated_cost_rub`, `actual_cost_rub` (запрет `< 0`, `bool`, `NaN`, `Infinity`, `-Infinity`, переполнений `MAX_INT32` / `MAX_RUB_AMOUNT` → `400 VALIDATION_ERROR`) в `estimate_max_cost_rub()`, `calculate_actual_cost_rub()`, `reserve()` и `settle()`, а также 7 `CHECK`-ограничений в `UsageLedger` и миграции `0002`. При некорректных данных провайдера в `settle()` резерв остаётся удержанным (`status='reserved'`).
+  - **`BUG-003` (`Critical`):** зафиксирован и задокументирован единый глобальный порядок блокировок (`pg_advisory_xact_lock(1, 1)` → `workspace` → `user` → `usage_ledger FOR UPDATE` → `system_limits FOR UPDATE`) во всех мутирующих функциях (`reserve`, `settle`, `release`, `mark_unknown_outcome`, `reconcile_release`, `sweep_stale_reservations`).
+  - **`BUG-004` (`High`):** все мутирующие финансовые операции работают через `_autonomous_financial_session()` в независимой транзакции; `settle()` атомарно фиксирует расход и `system_limits.emergency_stop = True` (в `live`), сохраняя их даже при `rollback()` внешней бизнес-транзакции.
+  - **Доп. замечания:** удалён побочный вызов `sweep_stale_reservations()` из read-only `GET`-методов (`get_user_limits_summary`, `get_workspace_usage_dashboard`); в `downgrade()` миграции `0002` добавлен явный fail-closed guard (`RuntimeError` при наличии строк `unknown_outcome`).
+- **Результаты проверок (R2, `AI_PROVIDER_MODE=mock`, PostgreSQL 16.2 через `pgserver`):**
+  - `ruff check .` (по всему `backend/`): `All checks passed!` (`0` ошибок).
+  - Миграции `0001` → seed + существующая запись → `0002` → guard при `unknown_outcome` (`DOWNGRADE_GUARD_OK`) → сверка → `downgrade 20261202_0001` → `upgrade head` (`MIGRATION_0002_EXISTING_DATA_CYCLE_OK`): успешно.
+  - `AI_PROVIDER_MODE=mock pytest -v`: **`24 passed in 16.47s`** (`0` failed, `0` skipped, `0` предупреждений, включая постоянные регрессионные тесты для `BUG-001`..`BUG-004`).
