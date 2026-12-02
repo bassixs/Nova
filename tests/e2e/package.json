@@ -1,0 +1,15 @@
+{
+  "name": "novalab-e2e",
+  "version": "0.1.0",
+  "private": true,
+  "description": "NOVA LAB Alpha 0.1 E2E test harness (strictly AI_PROVIDER_MODE=mock)",
+  "scripts": {
+    "test": "playwright test",
+    "test:smoke": "playwright test specs/smoke.spec.ts",
+    "test:guard": "node scripts/verify-mock-guard.mjs"
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.49.1",
+    "@types/node": "^22.10.2"
+  }
+}
