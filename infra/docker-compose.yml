@@ -1,0 +1,116 @@
+name: novalab
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    shm_size: 128mb
+    mem_limit: 768m
+    # PostgreSQL 16 memory & SSD tuning for 2-4 GB RAM VPS (ADR-001)
+    command:
+      - "postgres"
+      - "-c"
+      - "shared_buffers=128MB"
+      - "-c"
+      - "effective_cache_size=512MB"
+      - "-c"
+      - "work_mem=4MB"
+      - "-c"
+      - "maintenance_work_mem=64MB"
+      - "-c"
+      - "wal_buffers=4MB"
+      - "-c"
+      - "max_connections=50"
+      - "-c"
+      - "random_page_cost=1.1"
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-novalab}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-novalab_dev_password_change_me}
+      POSTGRES_DB: ${POSTGRES_DB:-novalab}
+    ports:
+      - "127.0.0.1:${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 5s
+    networks:
+      - novalab_net
+
+  backend:
+    build:
+      context: ../backend
+      dockerfile: ../infra/docker/backend.Dockerfile
+    restart: unless-stopped
+    mem_limit: 512m
+    env_file:
+      - path: ../.env
+        required: false
+    environment:
+      DATABASE_URL: ${DATABASE_URL:-postgresql+asyncpg://novalab:novalab_dev_password_change_me@postgres:5432/novalab}
+      AI_PROVIDER_MODE: ${AI_PROVIDER_MODE:-mock}
+      AITUNNEL_API_KEY: ${AITUNNEL_API_KEY:-}
+      AITUNNEL_BASE_URL: ${AITUNNEL_BASE_URL:-https://api.aitunnel.ru/v1}
+      REGISTRATION_MODE: ${REGISTRATION_MODE:-invite_only}
+      ALPHA_INVITE_CODE: ${ALPHA_INVITE_CODE:-NOVA-ALPHA-DEV-INVITE-CHANGE-ME}
+      SESSION_SECRET: ${SESSION_SECRET:-change_me_local_dev_session_secret_min_32_bytes}
+      COOKIE_SECURE: ${COOKIE_SECURE:-false}
+      MEDIA_ROOT: ${MEDIA_ROOT:-/data/media}
+      SEED_ADMIN_LOGIN: ${SEED_ADMIN_LOGIN:-admin}
+      SEED_ADMIN_PASSWORD: ${SEED_ADMIN_PASSWORD:-change_me_local_dev_admin_password}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+    expose:
+      - "8000"
+    volumes:
+      - media_data:/data/media
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/v1/health', timeout=3)",
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+    networks:
+      - novalab_net
+
+  nginx:
+    build:
+      context: ..
+      dockerfile: infra/docker/frontend.Dockerfile
+    restart: unless-stopped
+    mem_limit: 128m
+    ports:
+      - "${NGINX_HTTP_PORT:-80}:80"
+    volumes:
+      - ./nginx/default.conf:/etc/nginx/conf.d/default.conf:ro
+      - media_data:/data/media:ro
+    depends_on:
+      backend:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1/ || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 5s
+    networks:
+      - novalab_net
+
+volumes:
+  pgdata:
+  media_data:
+
+networks:
+  novalab_net:
+    driver: bridge
