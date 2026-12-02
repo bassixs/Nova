@@ -44,7 +44,22 @@
 - [ ] Заполнен отчёт исполнителя (блок 6) для финального ревью `00`.
 
 ## 6. Отчёт исполнителя (заполняется перед передачей на ревью `00`)
-- **Ветка и коммиты:**
+- **Ветка и коммиты:** ветка `ops/TASK-003` (от `main` `5deaa5e`); коммит реализации `a774d7c` (`ops(TASK-003): add local docker-compose, nginx SSE/X-Accel-Redirect, .env.example and E2E mock harness`) + коммит отчёта в `TASK-003.md`.
 - **Изменённые файлы:**
+  - `.env.example` (полный шаблон переменных из `ADR-001` без секретов: `AI_PROVIDER_MODE=mock`, `REGISTRATION_MODE=invite_only`, `COOKIE_SECURE=false`, `MEDIA_ROOT=/data/media`, `AITUNNEL_API_KEY=`)
+  - `infra/docker-compose.yml` (`postgres:16-alpine` с тюнингом `shared_buffers=128MB`, `effective_cache_size=512MB`, `work_mem=4MB`, `maintenance_work_mem=64MB`, `max_connections=50`, `mem_limit` под 2–4 GB RAM VPS, healthchecks, тома `pgdata` и `media_data`; сервисы `backend` и `nginx`)
+  - `infra/docker/backend.Dockerfile`, `infra/docker/frontend.Dockerfile`
+  - `infra/nginx/default.conf` (`/` -> SPA `try_files`, `/api/v1/.+/(stream|run)` и `/api/` -> `backend:8000` с `proxy_http_version 1.1`, `proxy_buffering off`, `proxy_cache off`, `chunked_transfer_encoding on`, `proxy_read_timeout 300s`, Docker DNS `127.0.0.11`; `/internal-media/` -> `internal; alias /data/media/;`)
+  - `tests/e2e/package.json`, `tests/e2e/package-lock.json`, `tests/e2e/tsconfig.json`, `tests/e2e/mock-guard.ts`, `tests/e2e/global-setup.ts`, `tests/e2e/playwright.config.ts`, `tests/e2e/specs/smoke.spec.ts`, `tests/e2e/scripts/verify-mock-guard.mjs`
+  - `docs/ops/local-dev.md`
+  - `docs/management/tasks/TASK-003.md` (только секция 6)
 - **Результаты проверок (`docker compose config` / `nginx -t` / smoke):**
+  - AST-парсинг YAML `infra/docker-compose.yml` (`yaml.parse`): `YAML_PARSED_OK` (`services=postgres,backend,nginx`, `volumes=pgdata,media_data`), все контексты и пути проверены; `env_file` помечен `required: false` с безопасными fallback-значениями для валидации `docker compose -f infra/docker-compose.yml config` даже до создания `.env`.
+  - Статический разбор лексем и директив `infra/nginx/default.conf`: проверены баланс блоков, точки с запятой, `proxy_buffering off`, `internal;`, `alias /data/media/;` и `resolver 127.0.0.11` (позволяет выполнять автономный `nginx -t` без запущенного `backend`).
+  - Каркас E2E (`tests/e2e`):
+    - `npm run test:guard`: `OK` — проверены принудительная установка `AI_PROVIDER_MODE=mock`, блокировка `AI_PROVIDER_MODE=live`, HTTP-preflight `/api/v1/health` и инварианты `.env.example`.
+    - `npx playwright test --list`: `3 tests in 1 file` (`[chromium-dark]`: `/api/v1/health`, закрытость `/internal-media/*` `404`, загрузка SPA-оболочки `/`).
+    - Негативный тест `AI_PROVIDER_MODE=live npx playwright test --list`: мгновенная блокировка с кодом выхода `1` (`[SECURITY/BUDGET BLOCK]`).
 - **Открытые вопросы / ограничения:**
+  - В локальной Windows-среде исполнения отсутствуют бинарники `docker` / `nginx` / WSL-дистрибутив, поэтому валидация `docker-compose.yml` и `default.conf` выполнена AST/лексическим валидатором, а полный прогон `docker compose up` + браузерный `npm run test:smoke` готовы к запуску на хосте с Docker после слияния `TASK-001` и `TASK-002`.
+  - Директории `backend/` и `frontend/` не затрагивались (0 изменений вне разрешённых путей).
