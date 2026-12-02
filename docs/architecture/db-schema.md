@@ -149,16 +149,21 @@
 | `model_id` | `UUID NOT NULL REFERENCES models(id)` | Модель |
 | `operation_type` | `VARCHAR(16) NOT NULL CHECK (operation_type IN ('chat', 'scenario', 'image', 'video'))` | Тип операции |
 | `reference_id` | `UUID NULL` | ID связанного сообщения или изображения |
+| `idempotency_key` | `VARCHAR(128) NULL` | Ключ идемпотентности клиентской операции (защита от повторного списания) |
 | `provider_mode` | `VARCHAR(8) NOT NULL CHECK (provider_mode IN ('live', 'mock'))` | Режим провайдера (для изоляции mock-тестов от live-бюджета) |
-| `status` | `VARCHAR(16) NOT NULL CHECK (status IN ('reserved', 'settled', 'released'))` | Состояние резервирования |
+| `status` | `VARCHAR(32) NOT NULL CHECK (status IN ('reserved', 'settled', 'released', 'unknown_outcome'))` | Состояние резервирования / сверки |
+| `max_output_tokens` | `INTEGER NULL` | Жёсткий потолок выходных токенов, по которому рассчитан консервативный резерв |
 | `prompt_tokens` | `INTEGER NOT NULL DEFAULT 0` | Фактические входные токены |
 | `completion_tokens` | `INTEGER NOT NULL DEFAULT 0` | Фактические выходные токены |
 | `units` | `INTEGER NOT NULL DEFAULT 0` | Кол-во единиц (для `image` / `video`) |
-| `reserved_cost_rub` | `NUMERIC(12, 4) NOT NULL DEFAULT 0` | Зарезервированная верхняя оценка (₽) |
+| `reserved_cost_rub` | `NUMERIC(12, 4) NOT NULL DEFAULT 0` | Зарезервированная консервативная верхняя оценка (₽) |
 | `actual_cost_rub` | `NUMERIC(12, 4) NOT NULL DEFAULT 0` | Итоговая списанная сумма (₽) |
+| `overage_rub` | `NUMERIC(12, 4) NOT NULL DEFAULT 0` | Превышение `MAX(actual_cost_rub - reserved_cost_rub, 0)` для аудита и алертов |
+| `reconciliation_note` | `TEXT NULL` | Причина перехода в `unknown_outcome` или результат сверки |
+| `expires_at` | `TIMESTAMPTZ NULL` | Плановый TTL активной брони (по умолчанию `created_at + 10 min`) |
 | `created_at` | `TIMESTAMPTZ NOT NULL DEFAULT NOW()` | Время резервирования |
-| `settled_at` | `TIMESTAMPTZ NULL` | Время закрытия/освобождения |
-- **Индексы:** `(provider_mode, status, created_at)`, `(provider_mode, workspace_id, created_at)`, `(provider_mode, user_id, created_at)`.
+| `settled_at` | `TIMESTAMPTZ NULL` | Время окончательного закрытия (`settled` / `released`) |
+- **Индексы:** `(provider_mode, status, created_at)`, `(provider_mode, workspace_id, created_at)`, `(provider_mode, user_id, created_at)`, частичный `UNIQUE (workspace_id, user_id, idempotency_key) WHERE idempotency_key IS NOT NULL`.
 
 ### 2.11. `system_limits` (singleton `id = 1`)
 | Поле | Тип и ограничения | Назначение |
@@ -174,25 +179,25 @@
 
 ---
 
-## 3. Протокол `Circuit Breaker` (Reserve → Settle / Release)
+## 3. Усиленный протокол `Circuit Breaker` (`Reserve → Settle / Release / Unknown Outcome`)
 
-1. **Изоляция режимов (`mock` vs `live`):** все расчёты сумм в `Circuit Breaker` фильтруют `usage_ledger` строго по `provider_mode = <текущий AI_PROVIDER_MODE>`. Это позволяет тестировать все 3 порога в `AI_PROVIDER_MODE=mock` без влияния на реальные `live`-расходы.
+1. **Изоляция режимов (`mock` vs `live`):** все расчёты сумм и ленивые переходы в `Circuit Breaker` фильтруют `usage_ledger` строго по `provider_mode = <текущий AI_PROVIDER_MODE>`. Это позволяет тестировать все пороги в `AI_PROVIDER_MODE=mock` отдельно от реальных `live`-расходов.
 2. **Порядок блокировок (без deadlock):** в короткой транзакции до обращения к провайдеру берутся `pg_advisory_xact_lock` в строго фиксированном порядке:
    1. `global` (фиксированный ключ);
    2. `workspace` (`hashtext(workspace_id::text)`);
    3. `user` (`hashtext(user_id::text)`).
-3. **Предпроверка (Reserve):**
-   - Ленивый sweep (или запрос с фильтром): записи `reserved` старше 10 минут без `settled_at` переводятся в `released` (`actual_cost_rub = 0`) либо не учитываются как активная бронь.
-   - Считается `effective_cost = CASE WHEN status = 'settled' THEN actual_cost_rub WHEN status = 'reserved' THEN reserved_cost_rub ELSE 0 END`.
-   - Проверяются 3 окна:
-     - `user` (за текущие сутки UTC): `spent + estimated <= effective_user_limit`;
-     - `workspace` (за текущий календарный месяц UTC): `spent + estimated <= effective_workspace_limit`;
-     - `global` (накопительно за всё время для данного `provider_mode`): `spent + estimated <= system_limits.global_budget_cap_rub`.
-   - При нарушении транзакция откатывается и возвращается HTTP `429` (`LIMIT_EXCEEDED_USER` | `LIMIT_EXCEEDED_WORKSPACE` | `LIMIT_EXCEEDED_GLOBAL`), либо `503` при `emergency_stop = TRUE`.
-   - При успехе вставляется строка `usage_ledger` со статусом `reserved`, транзакция коммитится (адвизорные блокировки снимаются до начала SSE-стрима).
-4. **Финализация (Settle / Release):**
-   - Успешное завершение: `status = 'settled'`, записываются фактические `prompt_tokens`, `completion_tokens`, `units`, `actual_cost_rub`, `settled_at = NOW()`.
-   - Ошибка до генерации: `status = 'released'`, `actual_cost_rub = 0`, `settled_at = NOW()`.
+3. **Идемпотентность и защита от повторного списания:**
+   - При передаче `idempotency_key` повторный запрос с тем же ключом (в рамках `workspace_id`, `user_id`) **не создаёт новую бронь** и возвращает существующую запись (либо `409 IDEMPOTENCY_CONFLICT`, если параметры операции/модели отличаются).
+   - Переход в `settled` или `released` возможен **ровно один раз** под `SELECT ... FOR UPDATE` (из `reserved` или `unknown_outcome`). Повторный `settle()` / `release()` запрещён (`409 CONFLICT`).
+4. **Консервативное резервирование (Reserve):**
+   - Для текстовых операций оценка рассчитывается по фактическим/оценочным входным токенам + жёсткому `max_output_tokens` (ограничиваемому на уровне запроса к адаптеру), для изображений/видео — по `unit_price_rub`.
+   - Просроченные `reserved` (где `expires_at < NOW()` и `settled_at IS NULL`) **не обнуляются в `released`**, а переводятся в **`unknown_outcome`** с сохранением `reserved_cost_rub`, так как HTTP-таймаут или потеря соединения не доказывают прекращение генерации на стороне провайдера.
+   - Считается `effective_cost = CASE WHEN status = 'settled' THEN actual_cost_rub WHEN status IN ('reserved', 'unknown_outcome') THEN reserved_cost_rub ELSE 0 END`.
+   - Проверяются 3 окна (`user` сутки UTC, `workspace` месяц UTC, `global` накопительно для `provider_mode`). При превышении — отказ `429` (`LIMIT_EXCEEDED_*`) или `503 EMERGENCY_STOP_ACTIVE` до вызова провайдера.
+5. **Финализация и сверка (Settle / Unknown Outcome / Release):**
+   - **Успешное завершение (включая поздний ответ провайдера после таймаута):** `settle()` принимает записи в статусах **`reserved` ИЛИ `unknown_outcome`**, фиксирует `actual_cost_rub`, рассчитывает `overage_rub = MAX(actual_cost_rub - reserved_cost_rub, 0)` и переводит запись в `settled`. Если при `provider_mode = 'live'` суммарный глобальный расход достиг или превысил `global_budget_cap_rub`, в качестве **дополнительной страховки** (не заменяющей корректное резервирование!) автоматически устанавливается `system_limits.emergency_stop = TRUE`.
+   - **Подтверждённый отказ ДО генерации** (валидация, явный `4xx` от провайдера до биллинга): `release()` переводит в `released` (`actual_cost_rub = 0`).
+   - **Сетевая ошибка / разрыв соединения / HTTP-таймаут (неизвестный результат):** `mark_unknown_outcome()` переводит запись в `unknown_outcome`, сохраняя удержание `reserved_cost_rub` в лимитах до явной сверки (`reconcile`) или позднего `settle()`.
 
 ## 4. Требования к CLI Seed-скрипту
 - Идемпотентный запуск (повторный вызов не падает и не дублирует записи):

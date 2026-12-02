@@ -13,6 +13,7 @@
 - **Формат денежных значений:** строка с фиксированной точностью в рублях (₽), например `"2500.0000"` или `"12.4500"` (без потерь точности float).
 - **Пагинация списков:** параметры `?limit=20&offset=0` (`limit` от 1 до 100); ответ: `{"items": [...], "total": 42, "limit": 20, "offset": 0}`.
 - **Изоляция пространств:** на **каждом** маршруте `/workspaces/{workspace_id}/...` backend обязан проверить, что текущий пользователь состоит в `workspace_members` для данного `workspace_id`. При отсутствии членства возвращается `403 FORBIDDEN_WORKSPACE` (либо `404`, не раскрывающий чужие данные, если сущность не найдена в пределах разрешённого `workspace_id`).
+- **Идемпотентность платных операций:** для `POST .../messages/stream`, `POST .../scenarios/{scenario_code}/run` и `POST .../images/generate` поддерживается опциональный заголовок `Idempotency-Key` (до 128 символов) для защиты от повторного списания при ретраях. При совпадении ключа с другими параметрами запроса возвращается `409 IDEMPOTENCY_CONFLICT`.
 
 ### 1.1. Единый формат ошибок
 Любой ответ со статусом `4xx` / `5xx` имеет вид:
@@ -47,11 +48,12 @@
 | `403` | `FEATURE_DISABLED` | Попытка вызова отключённой модели или закрытого Stretch Goal |
 | `404` | `NOT_FOUND` | Сущность не найдена (в рамках доступного пространства) |
 | `409` | `CONFLICT` | Логин уже занят или конфликт состояния |
+| `409` | `IDEMPOTENCY_CONFLICT` | Повторный `Idempotency-Key` с отличающимися параметрами или параллельной незавершённой операцией |
 | `429` | `LIMIT_EXCEEDED_USER` | Превышен дневной лимит пользователя (`Circuit Breaker`) |
 | `429` | `LIMIT_EXCEEDED_WORKSPACE` | Превышена месячная квота пространства (`Circuit Breaker`) |
 | `429` | `LIMIT_EXCEEDED_GLOBAL` | Достигнут глобальный потолок платформы (`global_budget_cap_rub`) |
 | `503` | `EMERGENCY_STOP_ACTIVE` | Активирован рубильник `system_limits.emergency_stop` |
-| `502` | `AI_PROVIDER_ERROR` | Ошибка внешнего провайдера AITunnel (при ошибке до генерации бронь `released`) |
+| `502` | `AI_PROVIDER_ERROR` | Ошибка провайдера AITunnel (при подтверждённом отказе до генерации — `released`; при сетевом разрыве/таймауте — `unknown_outcome` с удержанием резерва) |
 
 ---
 
@@ -347,3 +349,84 @@ Backend проверяет сессию и принадлежность к `work
   ]
 }
 ```
+
+---
+
+## 8. Deterministic Task Router («Интеллектуальный ввод»)
+
+### `POST /api/v1/workspaces/{workspace_id}/router/classify`
+Детерминированный backend-классификатор пользовательской задачи (без платных обращений к LLM; **0 ₽**, не создаёт записей в `usage_ledger`). Доступен участникам `workspace_id`.
+
+**Инварианты:**
+1. Классификатор **никогда не запускает** генерацию (особенно изображения/платные вызовы) автоматически (`auto_execute` всегда `false`).
+2. При неоднозначном запросе возвращается `decision_status = "ambiguous"` с массивом `alternatives` (2–3 варианта) для выбора пользователем.
+3. Пользователь на клиенте всегда может вручную переопределить предложенный режим (`NOVA LAB` сценарий или `NOVA PRO`).
+4. Контракт стабилен и позволяет в будущем заменить реализацию `router_engine` с `"deterministic_v1"` на LLM Router на backend без изменения клиентского кода.
+5. Текст `explanation` формулируется честно, без ложных заявлений об «интеллектуальном ИИ-агенте».
+
+**Request (`200 OK`):**
+```json
+{
+  "query": "Нужно сделать обложку и короткий пост про запуск пилота в Калужской области",
+  "has_text_attachment": false,
+  "attachment_extension": null
+}
+```
+- Ограничения: `query` — строка от 1 до 4 000 символов (после `trim()`). Если `has_text_attachment = true`, `attachment_extension` допускает только `".txt"` или `".md"` (иначе `400 UNSUPPORTED_FILE_TYPE`).
+
+**Response (`200 OK`):**
+```json
+{
+  "router_engine": "deterministic_v1",
+  "decision_status": "ambiguous",
+  "confidence": 0.62,
+  "recommended_mode": "lab",
+  "recommended_tool": "scenario",
+  "recommended_scenario_code": "social_post",
+  "suggested_model_code": "gpt-4o-mini",
+  "requires_confirmation": true,
+  "auto_execute": false,
+  "estimated_cost_tier": "low",
+  "explanation": "Запрос содержит признаки сразу двух задач: подготовка поста (текстовый сценарий) и создание обложки (генерация изображения). Выберите подходящий инструмент перед запуском.",
+  "alternatives": [
+    {
+      "mode": "lab",
+      "tool": "scenario",
+      "scenario_code": "social_post",
+      "suggested_model_code": "gpt-4o-mini",
+      "title": "Посты для соцсетей",
+      "requires_confirmation": true,
+      "estimated_cost_tier": "low"
+    },
+    {
+      "mode": "lab",
+      "tool": "scenario",
+      "scenario_code": "image_card",
+      "suggested_model_code": "flux-schnell",
+      "title": "Генерация изображений и карточек",
+      "requires_confirmation": true,
+      "estimated_cost_tier": "medium"
+    },
+    {
+      "mode": "pro",
+      "tool": "chat",
+      "scenario_code": null,
+      "suggested_model_code": "gpt-4o-mini",
+      "title": "Свободный диалог (NOVA PRO)",
+      "requires_confirmation": true,
+      "estimated_cost_tier": "low"
+    }
+  ]
+}
+```
+
+#### Допустимые значения полей ответа
+- `router_engine`: `"deterministic_v1"` *(в будущих версиях может меняться на `"llm_v1"` без изменения схемы ответа)*.
+- `decision_status`:
+  - `"matched"` — однозначно определена категория задачи и один основной инструмент (`recommended_*`);
+  - `"ambiguous"` — найдено >= 2 равновероятных категорий; требуется выбор из `alternatives`;
+  - `"fallback_chat"` — совпадений со специализированными сценариями недостаточно; предлагается свободный диалог в `NOVA PRO` (`recommended_mode = "pro"`, `recommended_tool = "chat"`, `recommended_scenario_code = null`).
+- `recommended_mode`: `"lab"` | `"pro"`.
+- `recommended_tool`: `"scenario"` | `"chat"` | `"image"`.
+- `recommended_scenario_code`: один из 6 кодов (`"text_edit"`, `"social_post"`, `"image_card"`, `"video_script"`, `"doc_analysis"`, `"business_email"`) или `null`.
+- `estimated_cost_tier`: `"low"` | `"medium"` (ориентир до запуска; для генерации изображений всегда `"medium"` и `requires_confirmation: true`).

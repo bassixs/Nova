@@ -1,0 +1,61 @@
+# TASK-005: Финансовое усиление Circuit Breaker (консервативный резерв, идемпотентность, `unknown_outcome` и сверка)
+
+- **Статус:** `TODO`
+- **Исполнитель:** `10` (Backend, рекомендуемая модель: `Claude Sonnet 5.5 Thinking`)
+- **Ветка:** `feat/be-TASK-005` *(работать строго в отдельном `git worktree` от актуального `main`)*
+- **Бюджет времени (оценка PO/00):** <= 5 ч
+- **Зависимости:** `TASK-004` (`DONE`), `docs/architecture/db-schema.md`, `docs/architecture/api-contracts.md`
+
+## 1. Цель и скоуп
+Устранить выявленные финансовые риски `Circuit Breaker` и `Usage Ledger` на уровне БД, сервиса и автотестов до подключения каких-либо платных генераций:
+1. **Миграция Alembic (`0002`):** привести таблицу `usage_ledger` в соответствие с обновлённой [db-schema.md](../../architecture/db-schema.md):
+   - добавить поля `idempotency_key (VARCHAR(128) NULL)`, `max_output_tokens (INTEGER NULL)`, `expires_at (TIMESTAMPTZ NULL)`, `overage_rub (NUMERIC(12, 4) NOT NULL DEFAULT 0)`, `reconciliation_note (TEXT NULL)`;
+   - расширить `CHECK` по `status` на `'reserved' | 'settled' | 'released' | 'unknown_outcome'`;
+   - создать частичный уникальный индекс `uq_usage_ledger_idempotency` по `(workspace_id, user_id, idempotency_key) WHERE idempotency_key IS NOT NULL`;
+   - проверить обратимость (`alembic upgrade head -> downgrade 20261202_0001 -> upgrade head`).
+2. **Консервативное резервирование (`reserve`):**
+   - добавить хелпер расчёта максимально допустимой стоимости операции (`estimate_max_cost_rub`) по входным токенам + жёсткому `max_output_tokens` (для текста) либо по `unit_price_rub` (для image/video);
+   - фиксировать `expires_at = created_at + timedelta(minutes=stale_minutes)`.
+3. **Идемпотентность и защита от повторного списания:**
+   - при передаче `idempotency_key` в `reserve()` в рамках `(workspace_id, user_id)` возвращать существующую запись `UsageLedger`, если параметры (`model_id`, `operation_type`, `max_output_tokens`, `reserved_cost_rub`) совпадают, либо `409 IDEMPOTENCY_CONFLICT` при расхождении параметров;
+   - гарантировать однократность финального списания (`settle` / `release` под `SELECT ... FOR UPDATE` допустимы только из `reserved` или `unknown_outcome`, повторный вызов даёт `409 CONFLICT`).
+4. **Обработка неизвестного результата (`unknown_outcome`) и сверка:**
+   - просроченные активные брони (`expires_at < now`, `settled_at IS NULL`) переводятся в **`unknown_outcome`** (а **НЕ** в `released`!), продолжая удерживать `reserved_cost_rub` в лимитах;
+   - добавить метод `mark_unknown_outcome()` (для сетевых ошибок / разрыва / HTTP-таймаута — HTTP-таймаут не считается доказательством прекращения генерации на стороне провайдера) и метод `reconcile_release()` (для явной административной/верифицированной сверки, если подтверждено отсутствие расхода у провайдера);
+   - `settle()` должен принимать как `reserved`, так и `unknown_outcome` (поздний ответ провайдера), списывать фактическую стоимость, фиксировать `overage_rub = MAX(actual_cost_rub - reserved_cost_rub, 0)` и при достижении `global_budget_cap_rub` в `provider_mode='live'` включать `system_limits.emergency_stop = True` в качестве **дополнительной** страховки.
+5. **Раздельный учёт `mock` и `live`:** все расчёты, sweep и `GET /api/v1/workspaces/{workspace_id}/usage` фильтруются строго по `provider_mode` и учитывают `reserved` + `unknown_outcome` в активном удержании квоты.
+6. **Техдолг из `AUDIT-002` (`Low`):** добавить `known-third-party = ["alembic"]` в `backend/pyproject.toml` (`[tool.ruff.lint.isort]`) и поправить перенос строки > 100 символов в `alembic/versions/20261202_0001_initial_schema.py`, чтобы `ruff check .` проходил полностью.
+7. **Автотесты (`pytest`, строго `AI_PROVIDER_MODE=mock`):**
+   - консервативный расчёт макс. резерва;
+   - идемпотентность (`idempotency_key` повтор с теми же параметрами и `409 IDEMPOTENCY_CONFLICT` при разных);
+   - просрочка TTL -> `unknown_outcome` (резерв НЕ обнуляется и продолжает блокировать лимит);
+   - `mark_unknown_outcome()` + поздний `settle()` с фиксацией `overage_rub`;
+   - автоматический `emergency_stop = True` при достижении `global_budget_cap_rub` в `live` (через mock-тест уровня сервиса без сетевых запросов);
+   - защита от повторного `settle`/`release` и строгая изоляция `mock` от `live`.
+
+## 2. Out of Scope (запрещено делать в этой задаче)
+- **Реальные платные генерации (`live`) и подключение реального клиента AITunnel** (до независимой приёмки `TASK-005` запрещено).
+- Реализация детерминированного роутера `router/classify`, SSE-чатов, 6 сценариев, Images и Академии (это `TASK-008`).
+- Правки в `frontend/`, `infra/`, `tests/e2e/`, `docs/architecture/`, `.github/`.
+
+## 3. Разрешённые пути (Write-доступ)
+- `backend/**`
+- `docs/management/tasks/TASK-005.md` *(только секция 6 «Отчёт исполнителя» при сдаче)*
+
+## 4. Источники правды
+- Решения: [decision-log.md](../../product/decision-log.md) (`D-06`, `D-11`, `D-15`)
+- Схема БД: [db-schema.md](../../architecture/db-schema.md) (разделы 2.10 и 3)
+- Контракты API: [api-contracts.md](../../architecture/api-contracts.md) (разделы 1, 1.2)
+
+## 5. Критерии приёмки (Definition of Done)
+- [ ] Миграция `0002` чисто накатывается и откатывается (`alembic upgrade head -> downgrade ... -> upgrade head`) на PostgreSQL 16.
+- [ ] `Circuit Breaker` реализует консервативный расчёт, `idempotency_key`, `unknown_outcome` при таймаутах/просрочке, поздний `settle()` с `overage_rub`, доп. страховку `emergency_stop` в `live` и раздельный учёт `mock`/`live`.
+- [ ] `ruff check .` (по всему `backend/`, включая `alembic/`) и `AI_PROVIDER_MODE=mock pytest -v` проходят полностью без единой ошибки или пропуска.
+- [ ] Реальные вызовы AITunnel отсутствуют (`0` сетевых обращений).
+- [ ] Заполнен отчёт исполнителя (секция 6), получен `AUDIT-005.md` (`PASS`) от `40` и проведено ревью `00`.
+
+## 6. Отчёт исполнителя (заполняется перед передачей в `40`)
+- **Ветка и коммиты:**
+- **Изменённые файлы:**
+- **Результаты тестов (`ruff check .`, миграции, `pytest` в `mock`):**
+- **Открытые вопросы / ограничения:**
