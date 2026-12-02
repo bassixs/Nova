@@ -6,14 +6,14 @@
 - **Бюджет:** <= 5 000 ₽ (глобальный потолок AITunnel в `system_limits`: **2 500 ₽**) | **Ресурс основателя:** ~2 ч/день (~14 ч/неделю).
 
 ## Текущий статус
-- **Этап:** Спринт 1 — инфраструктура и E2E-каркас (`TASK-003`) и ядро backend/БД/Circuit Breaker (`TASK-002`) влиты в `main`; задача `TASK-001` (`20`) в работе.
-- **Следующий шаг / ожидание:** завершение и приёмка `TASK-001` (`feat/fe-TASK-001`), затем постановка следующих задач Спринта 1.
+- **Этап:** Спринт 1 — все 3 стартовые задачи (`TASK-001`, `TASK-002`, `TASK-003`) приняты и влиты в `main`.
+- **Следующий шаг / ожидание:** постановка следующих задач (подключение реального HTTP/SSE API, AI Adapter `mock|live`, 6 сценариев, галерея изображений, Академия v0.1).
 
 ## Активные задачи Спринта 1 (без пересечения путей)
 
 | Задача | Исполнитель / Модель | Ветка | Разрешённые пути | Статус |
 | :--- | :--- | :--- | :--- | :---: |
-| [TASK-001](./management/tasks/TASK-001.md) | `20` (Claude Opus 5.5 Thinking) | `feat/fe-TASK-001` | `docs/design/`, `frontend/` | `IN_PROGRESS` |
+| [TASK-001](./management/tasks/TASK-001.md) | `20` (Claude Opus 5.5 Thinking) | `feat/fe-TASK-001` | `docs/design/`, `frontend/` | `DONE` |
 | [TASK-002](./management/tasks/TASK-002.md) | `10` (Claude Sonnet 5.5 Thinking) | `feat/be-TASK-002` | `backend/` | `DONE` |
 | [TASK-003](./management/tasks/TASK-003.md) | `40` (Gemini 4 Carbon High) | `ops/TASK-003` | `infra/`, `tests/e2e/`, `docs/ops/`, `docs/qa/`, `.env.example` | `DONE` |
 
@@ -28,7 +28,7 @@
 | [api-contracts.md](./architecture/api-contracts.md) | Контракты `/api/v1`, коды ошибок и спецификация SSE | `00` |
 | [risks.md](./management/risks.md) | Реестр ключевых рисков и меры митигации | `00` |
 | [bugs.md](./qa/bugs.md) | Реестр дефектов | `40` |
-| `docs/design/design-system.md` | Дизайн-система Dark Theme (создаётся в `TASK-001`) | `20` |
+| [design-system.md](./design/design-system.md) | Дизайн-система Dark Theme (Ploomar / Mozg AI) | `20` |
 
 ## Состав инженерного отдела
 - `00` — Главный инженер / Системный архитектор (`AGENTS.md`, `.agents/`, `docs/00_INDEX.md`, `docs/architecture/`, `docs/management/`, `docs/product/`)
