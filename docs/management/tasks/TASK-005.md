@@ -55,7 +55,20 @@
 - [ ] Заполнен отчёт исполнителя (секция 6), получен `AUDIT-005.md` (`PASS`) от `40` и проведено ревью `00`.
 
 ## 6. Отчёт исполнителя (заполняется перед передачей в `40`)
-- **Ветка и коммиты:**
+- **Ветка и коммиты:** ветка `feat/be-TASK-005` (от `main` `c4346a4`); коммит реализации `0142920` (`feat(be/TASK-005): harden Circuit Breaker with idempotency, unknown_outcome, and migration 0002`) + коммит отчёта в `TASK-005.md`.
 - **Изменённые файлы:**
+  - `backend/pyproject.toml` (`[tool.ruff.lint.isort] known-third-party = ["alembic"]`)
+  - `backend/alembic/versions/20261202_0001_initial_schema.py` (перенос строки <= 100 символов)
+  - `backend/alembic/versions/20261202_0002_usage_ledger_hardening.py` (миграция `0002`: `idempotency_key`, `max_output_tokens`, `overage_rub`, `reconciliation_note`, `expires_at`, расширение `status` на `unknown_outcome`, частичный `UNIQUE` индекс `uq_usage_ledger_idempotency`)
+  - `backend/app/db/models.py` (обновление модели `UsageLedger`)
+  - `backend/app/services/circuit_breaker.py` (`estimate_max_cost_rub`, идемпотентность + `409 IDEMPOTENCY_CONFLICT`, `sweep_stale_reservations` -> `unknown_outcome`, `mark_unknown_outcome`, `reconcile_release`, поздний `settle` из `reserved`/`unknown_outcome` с `overage_rub` и авто-`emergency_stop` при достижении `global_budget_cap_rub` в `live`, удержание `unknown_outcome` в лимитах и раздельном учёте `mock`/`live`)
+  - `backend/tests/conftest.py` (порядок импортов `alembic` под `isort`)
+  - `backend/tests/test_circuit_breaker.py` (обновлён тест TTL-просрочки + добавлены 5 новых тестов)
+  - `docs/management/tasks/TASK-005.md` (только секция 6)
 - **Результаты тестов (`ruff check .`, миграции, `pytest` в `mock`):**
+  - `ruff check .` (по всему `backend/`, включая `alembic/` и `tests/`): `All checks passed!` (0 ошибок).
+  - Миграции на PostgreSQL 16.2 (`pgserver`): `alembic upgrade head` -> `alembic downgrade 20261202_0001` -> `alembic upgrade head` — все переходы `Command exited with code 0`.
+  - `AI_PROVIDER_MODE=mock pytest -v` (0 реальных обращений к AITunnel): **`21 passed in 38.76s`** (0 failed, 0 skipped), включая тесты консервативного расчёта и `expires_at`, идемпотентности и `409 IDEMPOTENCY_CONFLICT`, просрочки TTL -> `unknown_outcome` и удержания квоты, `mark_unknown_outcome()` + позднего `settle()` с `overage_rub`, запрета повторного `settle`/`release`/`reconcile_release`, авто-`emergency_stop` только в `live` (без сети), и дашборда `GET /api/v1/workspaces/{id}/usage`.
 - **Открытые вопросы / ограничения:**
+  - Локально тесты и цикл миграции `0002` проверены на эфемерном PostgreSQL 16.2 через `pgserver`.
+  - Реальный `live`-клиент AITunnel не подключался (согласно разделу 2 `Out of Scope` до приёмки `TASK-005`).
